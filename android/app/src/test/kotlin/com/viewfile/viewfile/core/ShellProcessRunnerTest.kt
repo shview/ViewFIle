@@ -2,6 +2,7 @@ package com.viewfile.viewfile.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -15,6 +16,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class ShellProcessRunnerTest {
@@ -130,6 +132,34 @@ class ShellProcessRunnerTest {
         assertTrue("test did not consume enough data to exercise a busy reader", countAtReturn > 5)
         process.assertWorkersStopped()
         awaitNoNewShellThreads()
+    }
+
+    @Test
+    fun streamTimeoutInterruptsWaiterWithoutUncaughtException() {
+        val waiterStarted = CountDownLatch(1)
+        val waiterInterrupted = CountDownLatch(1)
+        val uncaught = AtomicReference<Throwable?>()
+        val process = FakeProcess.hanging {
+            Thread.currentThread().uncaughtExceptionHandler =
+                Thread.UncaughtExceptionHandler { _, error -> uncaught.set(error) }
+            waiterStarted.countDown()
+            try {
+                CountDownLatch(1).await()
+            } catch (error: InterruptedException) {
+                waiterInterrupted.countDown()
+                throw error
+            }
+        }
+
+        val result = ShellProcessRunner.runStream(process, 200) {}
+
+        assertEquals(-1, result.code)
+        assertTrue(result.err.contains("timeout"))
+        assertTrue(waiterStarted.await(1_500, TimeUnit.MILLISECONDS))
+        assertTrue(waiterInterrupted.await(1_500, TimeUnit.MILLISECONDS))
+        await("destroy was not called") { process.destroyCalled.get() }
+        awaitNoNewShellThreads()
+        assertNull("uncaught error on the stream waiter", uncaught.get())
     }
 
     @Test
@@ -261,7 +291,8 @@ class ShellProcessRunnerTest {
         private val stdoutWriter: ((OutputStream) -> Unit)?,
         private val stderrWriter: ((OutputStream) -> Unit)?,
         private val configuredExitCode: Int,
-        startWriters: Boolean
+        startWriters: Boolean,
+        private val beforeWait: (() -> Unit)? = null,
     ) : Process() {
         private val stdoutIn = PipedInputStream(1_024)
         private val stdoutOut = PipedOutputStream(stdoutIn)
@@ -309,6 +340,7 @@ class ShellProcessRunnerTest {
         override fun getErrorStream(): InputStream = stderrIn
 
         override fun waitFor(): Int {
+            beforeWait?.invoke()
             exited.await()
             return configuredExitCode
         }
@@ -359,7 +391,8 @@ class ShellProcessRunnerTest {
                 exitCode: Int = 0
             ) = FakeProcess(stdoutWriter, stderrWriter, exitCode, startWriters = true)
 
-            fun hanging() = FakeProcess(null, null, 0, startWriters = false)
+            fun hanging(beforeWait: (() -> Unit)? = null) =
+                FakeProcess(null, null, 0, startWriters = false, beforeWait = beforeWait)
         }
     }
 }

@@ -267,10 +267,10 @@ object FileOps {
     // ---------- 写操作（需 UI 确认） ----------
 
     /** 返回 null=成功，否则为错误信息。应用 UID 失败时可安全回退特权 helper。 */
-    fun rename(db: SQLiteDatabase, path: String, newName: String): String? {
+    fun rename(db: SQLiteDatabase, path: String, newName: String, trimName: Boolean = true): String? {
         val old = File(path)
-        val clean = newName.trim()
-        if (clean.isEmpty() || clean.contains('/')) return "文件名不合法"
+        val clean = if (trimName) newName.trim() else newName
+        if (!BatchRename.validName(clean)) return "文件名不合法"
         val tier = PrivShell.tier()
         val oldVisible = existsNoFollow(old)
         if (!oldVisible && tier == PrivShell.Tier.NONE) {
@@ -278,7 +278,13 @@ object FileOps {
         }
         if (old.name == clean) return null
         val target = File(old.parentFile, clean)
-        if (existsNoFollow(target)) return "已存在同名项目"
+        val rawOld = renameBackendPath(old.absolutePath, tier)
+        val rawNew = renameBackendPath(target.absolutePath, tier)
+        val targetVisible = existsNoFollow(target)
+        // 原始共享存储改名后，FUSE 的路径属性仍可能暂时缓存旧名称。
+        val staleTarget = targetVisible && rawNew != target.absolutePath &&
+            renamePathStates(setOf(target.absolutePath), tier)[target.absolutePath] == BatchRename.PathState.MISSING
+        if (targetVisible && !staleTarget) return "已存在同名项目"
 
         val helper = Engine.nativeHelperPath()
             ?: return "重命名失败（原生安全重命名组件缺失）"
@@ -286,8 +292,8 @@ object FileOps {
         // 普通可见路径也必须使用内核原子 RENAME_NOREPLACE。ProcessBuilder 传参数
         // 数组，不经过 shell，路径中的空格、引号和元字符不会被重新解释。
         var renamed = false
-        var canRetryPrivileged = !oldVisible
-        if (oldVisible) {
+        var canRetryPrivileged = !oldVisible || staleTarget
+        if (oldVisible && !staleTarget) {
             val direct = try {
                 ShellProcessRunner.run(
                     ProcessBuilder(*NativeRenameProtocol.arguments(
@@ -310,8 +316,6 @@ object FileOps {
             }
         }
         if (!renamed && canRetryPrivileged && tier != PrivShell.Tier.NONE) {
-            val rawOld = RootScanner.toRaw(old.absolutePath)
-            val rawNew = RootScanner.toRaw(target.absolutePath)
             if (PrivShell.needsRealRoot(rawOld) && tier != PrivShell.Tier.ROOT) {
                 return "该位置只有真正的 root 才能修改（Shizuku 不够）"
             }
@@ -324,9 +328,14 @@ object FileOps {
         if (!renamed) return "重命名失败（存储权限或跨区限制）"
 
         // v3 结构：重命名只改一行 name（后代经 parent_id 链天然正确）
-        val id = rowId(db, old.absolutePath)
-        if (id != null) {
-            db.execSQL("UPDATE entry SET name=? WHERE id=?", arrayOf(clean, id.toString()))
+        try {
+            val id = rowId(db, old.absolutePath)
+            if (id != null) {
+                db.execSQL("UPDATE entry SET name=? WHERE id=?", arrayOf(clean, id.toString()))
+            }
+        } catch (e: android.database.sqlite.SQLiteException) {
+            // The filesystem rename has completed. Caller hints reconcile this parent.
+            Log.w(TAG, "index update after rename failed", e)
         }
         Log.i(TAG, "renamed ${old.absolutePath} -> ${target.absolutePath}")
         return null
@@ -334,6 +343,72 @@ object FileOps {
 
     private fun existsNoFollow(file: File): Boolean =
         Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+
+    private fun renameBackendPath(path: String, tier: PrivShell.Tier): String =
+        if (tier == PrivShell.Tier.ROOT) RootScanner.toRaw(path) else path
+
+    internal fun batchRenamePathStates(paths: Set<String>): Map<String, BatchRename.PathState> =
+        renamePathStates(paths, PrivShell.tier())
+
+    private fun renamePathStates(paths: Set<String>, tier: PrivShell.Tier): Map<String, BatchRename.PathState> {
+        if (paths.isEmpty()) return emptyMap()
+        val result = HashMap<String, BatchRename.PathState>(paths.size)
+        val readableParents = HashMap<File, Boolean>()
+        val pending = ArrayList<Pair<String, String>>()
+        var commandBytes = 0
+
+        fun flush() {
+            if (pending.isEmpty()) return
+            val quotedPaths = pending.joinToString(" ") { it.second }
+            val command = "set -- $quotedPaths; for vf_path do " +
+                "vf_parent=\${vf_path%/*}; " +
+                "if [ -e \"\$vf_path\" ] || [ -L \"\$vf_path\" ]; then printf E; " +
+                "elif [ -d \"\$vf_parent\" ] && [ -r \"\$vf_parent\" ] && " +
+                "[ -x \"\$vf_parent\" ]; then printf M; else printf U; fi; done"
+            val output = PrivShell.run(command)
+            val codes = output.out.trim()
+            if (output.ok && codes.length == pending.size && codes.all { it in "EMU" }) {
+                for ((index, entry) in pending.withIndex()) {
+                    result[entry.first] = when (codes[index]) {
+                        'E' -> BatchRename.PathState.EXISTS
+                        'M' -> BatchRename.PathState.MISSING
+                        else -> BatchRename.PathState.UNREADABLE
+                    }
+                }
+            }
+            pending.clear()
+            commandBytes = 0
+        }
+
+        for (path in paths) {
+            val backendPath = renameBackendPath(path, tier)
+            if (backendPath == path) {
+                val file = File(path)
+                if (existsNoFollow(file)) {
+                    result[path] = BatchRename.PathState.EXISTS
+                    continue
+                }
+                val parent = file.parentFile
+                val readable = parent != null && readableParents.getOrPut(parent) {
+                    parent.isDirectory && parent.canRead() && parent.canExecute()
+                }
+                if (readable) {
+                    result[path] = BatchRename.PathState.MISSING
+                    continue
+                }
+            }
+            result[path] = BatchRename.PathState.UNREADABLE
+            if (tier == PrivShell.Tier.NONE ||
+                (tier != PrivShell.Tier.ROOT && PrivShell.needsRealRoot(backendPath))) continue
+            val quoted = shq(backendPath)
+            val bytes = quoted.toByteArray(Charsets.UTF_8).size + 1
+            if (commandBytes + bytes > 48_000) flush()
+            pending.add(path to quoted)
+            commandBytes += bytes
+        }
+        flush()
+        return result
+    }
 
     /** 返回 (成功数, 失败路径列表)。FUSE 失败时回退 root rm */
     fun delete(db: SQLiteDatabase, paths: List<String>): Pair<Int, List<String>> {
@@ -378,7 +453,10 @@ object FileOps {
         while (stack.isNotEmpty()) {
             val d = stack.pop()
             ordered.push(d)
-            d.listFiles()?.let { stack.addAll(it) }
+            if (Files.isDirectory(d.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                val children = d.listFiles() ?: return false
+                stack.addAll(children)
+            }
         }
         var ok = true
         for (f in ordered) {
@@ -421,7 +499,12 @@ object FileOps {
         for (src in paths) {
             val f = File(src)
             val target = File(destDir, f.name)
-            if (target.exists()) {
+            val overlap = runCatching { TransferFiles.overlapsSource(f, target) }.getOrNull()
+            if (overlap != false) {
+                failed.add(if (overlap == true) "$src → 目标与源重叠" else "$src → 无法确认目标路径")
+                continue
+            }
+            if (existsNoFollow(target)) {
                 failed.add("$src → 已存在同名")
                 continue
             }
@@ -441,54 +524,90 @@ object FileOps {
     }
 
     private fun moveOne(src: File, target: File): Boolean {
-        // 先尝试 FUSE rename
-        if (src.renameTo(target)) return true
-        // root 回退
-        if (PrivShell.tier() != PrivShell.Tier.NONE) {
+        val helper = Engine.nativeHelperPath()
+        val visible = existsNoFollow(src)
+        if (helper != null && visible) {
+            val direct = try {
+                ShellProcessRunner.run(
+                    ProcessBuilder(*NativeRenameProtocol.arguments(
+                        helper, src.absolutePath, target.absolutePath,
+                    ).toTypedArray()).start(),
+                    15_000,
+                )
+            } catch (_: Exception) {
+                SuShell.Result(-1, "", "")
+            }
+            when (NativeRenameProtocol.decideDirectResult(direct.code, existsNoFollow(src))) {
+                NativeRenameProtocol.DirectDecision.SUCCESS -> return true
+                NativeRenameProtocol.DirectDecision.CONFLICT,
+                NativeRenameProtocol.DirectDecision.UNCERTAIN -> return false
+                NativeRenameProtocol.DirectDecision.RETRY_PRIVILEGED -> Unit
+            }
+        }
+        if (helper != null && privilegedTransferAllowed(src, target)) {
             val rawSrc = RootScanner.toRaw(src.absolutePath)
             val rawDst = RootScanner.toRaw(target.absolutePath)
-            if (PrivShell.needsRealRoot(rawSrc) && PrivShell.tier() != PrivShell.Tier.ROOT) return false
-            if (PrivShell.run("mv ${shq(rawSrc)} ${shq(rawDst)}").ok && File(rawDst).exists()) return true
+            val result = PrivShell.run(
+                privilegedTransferGuard(rawSrc, rawDst) +
+                        NativeRenameProtocol.command(helper, rawSrc, rawDst)
+            )
+            if (result.ok) return true
+            if (result.code == NativeRenameProtocol.EEXIST || !existsNoFollow(src)) return false
         }
-        // 跨分区：copy + delete
-        return if (copyOne(src, target)) deleteRecursively(src) else false
+        // Cross-filesystem moves remove only the entries from the completed local copy.
+        return TransferFiles.copyWithoutOverwrite(src, target, removeSource = true) ==
+                TransferFiles.CopyResult.SUCCESS
     }
 
     private fun copyOne(src: File, target: File): Boolean {
-        return try {
-            if (src.isDirectory) {
-                if (!target.mkdirs()) return false
-                val children = src.listFiles() ?: return true  // 空/不可读 → 已复制（空）
-                for (child in children) {
-                    if (!copyOne(child, File(target, child.name))) return false
-                }
-                true
-            } else {
-                src.inputStream().use { input ->
-                    target.outputStream().use { output -> input.copyTo(output, 65536) }
-                }
-                true
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "copy failed ${src.absolutePath}: ${t.message}")
-            // root 回退（cp -r 处理目录/特殊文件）
-            if (PrivShell.tier() != PrivShell.Tier.NONE) {
-                val rawSrc = RootScanner.toRaw(src.absolutePath)
-                val rawDst = RootScanner.toRaw(target.absolutePath)
-                PrivShell.run("cp -r ${shq(rawSrc)} ${shq(rawDst)}").ok && File(rawDst).exists()
-            } else false
+        when (TransferFiles.copyWithoutOverwrite(src, target)) {
+            TransferFiles.CopyResult.SUCCESS -> return true
+            TransferFiles.CopyResult.PARTIAL -> return false
+            TransferFiles.CopyResult.FAILED -> Unit
         }
+        val helper = Engine.nativeHelperPath() ?: return false
+        if (!privilegedTransferAllowed(src, target) || existsNoFollow(target)) return false
+        val rawSrc = RootScanner.toRaw(src.absolutePath)
+        val rawDst = RootScanner.toRaw(target.absolutePath)
+        val workDir = File(rawDst).parentFile ?: return false
+        val template = shq(File(workDir, ".viewfile-transfer-XXXXXXXX").path)
+        // The private staging directory is unique. The final rename never overwrites an entry.
+        val result = PrivShell.run(
+            privilegedTransferGuard(rawSrc, rawDst) +
+                    "stage=\$(mktemp -d $template) || exit \$?; " +
+                    "stage_id=\$(stat -c %d:%i \"\$stage\") || exit \$?; " +
+                    "trap 'if [ \"\$(stat -c %d:%i \"\$stage\" 2>/dev/null)\" = \"\$stage_id\" ]; " +
+                    "then rm -rf -- \"\$stage\"; fi' EXIT; " +
+                    "cp -RP -- ${shq(rawSrc)} \"\$stage/item\" && " +
+                    "${shq(helper)} --rename-noreplace \"\$stage/item\" ${shq(rawDst)}"
+        )
+        return result.ok
+    }
+
+    private fun privilegedTransferAllowed(src: File, target: File): Boolean {
+        val tier = PrivShell.tier()
+        if (tier == PrivShell.Tier.NONE) return false
+        return tier == PrivShell.Tier.ROOT ||
+                (!PrivShell.needsRealRoot(RootScanner.toRaw(src.absolutePath)) &&
+                        !PrivShell.needsRealRoot(RootScanner.toRaw(target.absolutePath)))
+    }
+
+    /** Resolve paths again in the privileged view, where protected aliases are visible. */
+    private fun privilegedTransferGuard(source: String, target: String): String {
+        val parent = File(target).parent ?: return "exit 22; "
+        return "src_path=\$(readlink -f ${shq(source)}) || exit 22; " +
+                "dest_path=\$(readlink -f ${shq(parent)}) || exit 22; " +
+                "case \"\$dest_path/\" in \"\${src_path%/}\"/*) exit 22;; esac; "
     }
 
     /** 移动后更新索引行（源→目标，含子树 parent 链） */
     private fun moveRows(db: SQLiteDatabase, oldPath: String, newPath: String) {
         val id = rowId(db, oldPath) ?: return
-        val oldName = oldPath.substringAfterLast('/')
         val newName = newPath.substringAfterLast('/')
         val newParentPath = newPath.substringBeforeLast('/').ifEmpty { "/" }
         val newPid = rowId(db, newParentPath) ?: return
         db.execSQL(
-            "UPDATE entry SET parent_id=?, name=? WHERE id=?",
+            "UPDATE OR IGNORE entry SET parent_id=?, name=? WHERE id=?",
             arrayOf(newPid.toString(), newName, id.toString())
         )
         Engine.index.pruneDirMaps(oldPath)

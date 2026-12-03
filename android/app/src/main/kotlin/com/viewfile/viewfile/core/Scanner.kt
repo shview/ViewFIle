@@ -2,6 +2,9 @@ package com.viewfile.viewfile.core
 
 import android.util.Log
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,6 +25,7 @@ class Scanner {
         writer: IndexSink,
         rootPath: String,
         skipSubtrees: Set<String> = emptySet(),
+        scope: IndexScope = IndexScope.DEFAULT,
         onProgress: ((files: Int, dirs: Int, current: String) -> Unit)? = null
     ): Count {
         val count = Count()
@@ -31,7 +35,10 @@ class Scanner {
         val stack = ConcurrentLinkedDeque<File>()
         val queue = ConcurrentLinkedQueue<Array<Any?>>()
         val alive = AtomicInteger(0)
-        stack.push(File(rootPath))
+        val root = File(rootPath)
+        if (!scope.allowsDirectory(rootPath) || !root.isDirectory) return count
+        writer.add(root.absolutePath, root.parent ?: "/", root.name, true, 0, root.lastModified())
+        stack.push(root)
 
         fun maybeProgress(current: String, force: Boolean = false) {
             if (onProgress == null) return
@@ -51,11 +58,15 @@ class Scanner {
                         if (dir.absolutePath in skipSubtrees) continue
                         val children = dir.listFiles() ?: continue
                         for (f in children) {
+                            if (!scope.allowsDirectory(f.path)) continue
                             try {
-                                val isDir = f.isDirectory
+                                val attrs = Files.readAttributes(f.toPath(), BasicFileAttributes::class.java,
+                                    LinkOption.NOFOLLOW_LINKS)
+                                val isDir = attrs.isDirectory
+                                if (!isDir && (!attrs.isRegularFile || !scope.allowsFile(f.name))) continue
                                 queue.add(arrayOf(
                                     f.absolutePath, dir.absolutePath, f.name, isDir,
-                                    if (isDir) 0L else f.length(), f.lastModified()))
+                                    if (isDir) 0L else attrs.size(), attrs.lastModifiedTime().toMillis()))
                                 if (isDir) {
                                     dirs.incrementAndGet()
                                     if (f.absolutePath !in skipSubtrees) stack.addLast(f)

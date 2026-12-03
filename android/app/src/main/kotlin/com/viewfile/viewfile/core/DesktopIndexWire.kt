@@ -1,0 +1,128 @@
+package com.viewfile.viewfile.core
+
+import java.io.BufferedOutputStream
+import java.io.OutputStream
+import java.util.zip.GZIPOutputStream
+
+internal data class DesktopIndexFrame(
+    val mode: String,
+    val epoch: String,
+    val revision: Long,
+    val base: Long = 0,
+    val entries: Int = 0,
+    val rows: SearchIndex.SoA? = null,
+    val changes: List<DesktopRowChange>? = null,
+    val error: String? = null,
+)
+
+internal fun desktopParentId(rows: SearchIndex.SoA, row: Int): Long =
+    rows.parentId[row].let { if (it < 0) 0 else rows.entryId[it] }
+
+/** Writes the compact wire projection straight from the UTF-8 name pool. */
+internal object DesktopIndexWire {
+    fun write(output: OutputStream, frame: DesktopIndexFrame) {
+        BufferedOutputStream(GZIPOutputStream(output, 32 * 1024), 64 * 1024).use { buffer ->
+            Writer(buffer).write(frame)
+        }
+    }
+
+    private class Writer(private val output: OutputStream) {
+        private val number = ByteArray(20)
+
+        fun write(frame: DesktopIndexFrame) {
+            ascii("{\"version\":1,\"mode\":")
+            text(frame.mode)
+            ascii(",\"epoch\":")
+            text(frame.epoch)
+            ascii(",\"revision\":")
+            integer(frame.revision)
+            ascii(",\"base\":")
+            integer(frame.base)
+            ascii(",\"entries\":")
+            integer(frame.entries.toLong())
+            frame.error?.let {
+                ascii(",\"error\":")
+                text(it)
+            }
+            ascii("}\n")
+            val rows = frame.rows
+            when (frame.mode) {
+                "full" -> if (rows != null) for (i in 0 until rows.n) row(rows, i)
+                "delta" -> for (change in checkNotNull(frame.changes)) {
+                    output.write('['.code)
+                    integer(change.id)
+                    change.row?.let { row ->
+                        output.write(','.code)
+                        integer(row.parentId)
+                        output.write(','.code)
+                        text(row.name)
+                        metadata(row.isDirectory, row.size, row.mtimeMs)
+                    }
+                    ascii("]\n")
+                }
+            }
+            ascii("{\"done\":true}\n")
+        }
+
+        private fun row(rows: SearchIndex.SoA, i: Int) {
+            output.write('['.code)
+            integer(rows.entryId[i])
+            output.write(','.code)
+            integer(desktopParentId(rows, i))
+            output.write(','.code)
+            val ref = rows.nameRef[i]
+            quoted(rows.namePool, rows.nameOff[ref], rows.nameOff[ref + 1])
+            metadata(rows.isDir[i].toInt() == 1, rows.size[i], rows.mtime[i])
+            ascii("]\n")
+        }
+
+        private fun metadata(isDirectory: Boolean, size: Long, mtime: Long) {
+            ascii(if (isDirectory) ",true," else ",false,")
+            integer(size)
+            output.write(','.code)
+            integer(mtime)
+        }
+
+        private fun integer(value: Long) {
+            // Keep the intermediate negative so Long.MIN_VALUE needs no special case.
+            var n = if (value > 0) -value else value
+            var start = number.size
+            do {
+                number[--start] = ('0'.code - (n % 10).toInt()).toByte()
+                n /= 10
+            } while (n != 0L)
+            if (value < 0) number[--start] = '-'.code.toByte()
+            output.write(number, start, number.size - start)
+        }
+
+        private fun ascii(value: String) {
+            for (char in value) output.write(char.code)
+        }
+
+        private fun text(value: String) {
+            val bytes = value.toByteArray(Charsets.UTF_8)
+            quoted(bytes, 0, bytes.size)
+        }
+
+        private fun quoted(bytes: ByteArray, from: Int, to: Int) {
+            output.write('"'.code)
+            var start = from
+            for (i in from until to) {
+                val byte = bytes[i].toInt() and 0xff
+                if (byte >= 32 && byte != '"'.code && byte != '\\'.code) continue
+                output.write(bytes, start, i - start)
+                output.write('\\'.code)
+                if (byte == '"'.code || byte == '\\'.code) output.write(byte) else {
+                    ascii("u00")
+                    output.write(HEX[byte shr 4].code)
+                    output.write(HEX[byte and 15].code)
+                }
+                start = i + 1
+            }
+            output.write(bytes, start, to - start)
+            output.write('"'.code)
+        }
+    }
+
+    private const val HEX = "0123456789abcdef"
+}

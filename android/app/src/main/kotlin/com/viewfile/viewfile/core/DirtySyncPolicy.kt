@@ -2,8 +2,8 @@ package com.viewfile.viewfile.core
 
 internal const val MAX_DIRTY_SYNC_SCOPE = 256
 internal const val MAX_SCOPED_ROOT_SHELL_CALLS = 16
-internal const val WATCHER_DISPATCH_QUIET_MS = 2000L
-internal const val WATCHER_SETTLE_QUIET_MS = WATCHER_DISPATCH_QUIET_MS + 500L
+internal const val WATCHER_DISPATCH_QUIET_MS = 650L
+internal const val WATCHER_SETTLE_QUIET_MS = 2500L
 
 data class WatcherDirtyActivity(val sourceId: Long, val atElapsedMs: Long)
 
@@ -80,8 +80,16 @@ internal fun planDirtyScope(
 }
 
 internal fun normalizeDirtyPath(path: String): String {
-    val trimmed = path.trim().replace(Regex("/+"), "/").trimEnd('/')
+    val trimmed = path.trimStart().replace(Regex("/+"), "/").trimEnd('/')
     return if (trimmed.isEmpty()) "/" else trimmed
+}
+
+internal fun normalizeIndexedDirectory(path: String): String {
+    val normalized = normalizeDirtyPath(path)
+    if (normalized == "/sdcard" || normalized.startsWith("/sdcard/")) {
+        return RootScanner.FUSE_SDCARD + normalized.substring("/sdcard".length)
+    }
+    return RootScanner.toDisplay(normalized)
 }
 
 internal fun dirtyParent(path: String): String? {
@@ -180,6 +188,7 @@ internal data class WatcherSyncLaunch(
     val settleDeferredByActivity: Int = 0,
     val quietAgeMs: Long = 0L,
     val quietRemainingMs: Long = 0L,
+    val exactBeforeFull: Set<String> = emptySet(),
 )
 
 internal enum class WatcherSyncCause { EVENT, TRAILING, RECOVERY, SETTLE }
@@ -218,11 +227,19 @@ internal class WatcherSyncCoalescer {
         launch: WatcherSyncLaunch,
         successfulAndComplete: Boolean,
         allowTrailing: Boolean,
+        yieldedForExact: Boolean = false,
     ): WatcherSyncLaunch? {
         check(running)
         running = false
-        if (!successfulAndComplete) merge(null)
+        if (!successfulAndComplete) {
+            if (!yieldedForExact) merge(launch.dirtyDirectories ?: launch.exactBeforeFull)
+            merge(null)
+        }
         if (!allowTrailing) return null
+        if (yieldedForExact && pendingDirty.isNotEmpty()) {
+            // The interrupted full walk is still necessary. The exact paths run first.
+            return take(recoveryAttempt = false, cause = WatcherSyncCause.TRAILING)
+        }
         if (!successfulAndComplete &&
             (launch.recoveryAttempt || launch.dirtyDirectories == null)
         ) return null
@@ -241,12 +258,11 @@ internal class WatcherSyncCoalescer {
         pending = true
         if (dirtyDirectories == null) {
             pendingFull = true
-            pendingDirty.clear()
-        } else if (!pendingFull) {
+        } else {
             pendingDirty.addAll(dirtyDirectories)
-            if (pendingDirty.size > MAX_DIRTY_SYNC_SCOPE) {
+            while (pendingDirty.size > MAX_DIRTY_SYNC_SCOPE) {
                 pendingFull = true
-                pendingDirty.clear()
+                pendingDirty.remove(pendingDirty.first())
             }
         }
     }
@@ -261,18 +277,21 @@ internal class WatcherSyncCoalescer {
         quietRemainingMs: Long = 0L,
     ): WatcherSyncLaunch? {
         if (!pending) return null
-        val scope = if (pendingFull) null else pendingDirty.toSet()
+        val exact = pendingDirty.toSet()
+        val scope = if (pendingFull) null else exact
+        val exactBeforeFull = if (pendingFull) exact else emptySet()
         pending = false
         pendingFull = false
         pendingDirty.clear()
         running = true
         return WatcherSyncLaunch(
             scope, recoveryAttempt, cause, settleCoalesced, settleCancelled,
-            settleDeferredByActivity, quietAgeMs, quietRemainingMs)
+            settleDeferredByActivity, quietAgeMs, quietRemainingMs, exactBeforeFull)
     }
 
     internal fun isRunning(): Boolean = running
     internal fun hasPendingFull(): Boolean = pending && pendingFull
+    internal fun hasPendingExact(): Boolean = pendingDirty.isNotEmpty()
 }
 
 internal data class RoutedWatcherSync<C>(
@@ -324,12 +343,14 @@ internal class WatcherSyncConfigRouter<C> {
         work: RoutedWatcherSync<C>,
         successfulAndComplete: Boolean,
         allowTrailing: Boolean,
+        yieldedForExact: Boolean = false,
     ): RoutedWatcherSyncCompletion<C> {
         val current = config.takeIf { desiredForeground }
         val next = coalescer.complete(
             work.launch,
             successfulAndComplete,
             allowTrailing = allowTrailing && current != null,
+            yieldedForExact = yieldedForExact,
         )
         return RoutedWatcherSyncCompletion(
             notifyConfig = current,
@@ -337,6 +358,8 @@ internal class WatcherSyncConfigRouter<C> {
                 else RoutedWatcherSync(next, current),
         )
     }
+
+    fun hasPendingExact(): Boolean = coalescer.hasPendingExact()
 
     fun kick(): RoutedWatcherSync<C>? {
         val current = config

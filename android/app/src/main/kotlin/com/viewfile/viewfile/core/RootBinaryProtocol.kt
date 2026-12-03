@@ -1,6 +1,5 @@
 package com.viewfile.viewfile.core
 
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
@@ -9,38 +8,51 @@ internal class RootBinaryRecordParser(
 ) {
     private enum class State { HEADER, PATHS, META }
     private var state = State.HEADER
-    private val field = ByteArrayOutputStream()
+    private var field = ByteArray(256)
+    private var fieldSize = 0
+    private val utf8 = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
     private val paths = ArrayList<String>(256)
     private var expected = 0
     private var metadataRead = 0
 
     fun accept(bytes: ByteArray, length: Int = bytes.size) {
         require(length in 0..bytes.size)
-        for (i in 0 until length) {
-            val b = bytes[i]
-            val delimiter = when (state) {
-                State.HEADER, State.META -> b == '\n'.code.toByte()
-                State.PATHS -> b == 0.toByte()
-            }
-            if (delimiter) consumeField() else {
-                if (field.size() >= MAX_FIELD_BYTES) error("root record field overflow")
-                field.write(b.toInt())
+        var cursor = 0
+        while (cursor < length) {
+            val delimiter: Byte = if (state == State.PATHS) 0 else '\n'.code.toByte()
+            val start = cursor
+            while (cursor < length && bytes[cursor] != delimiter) cursor++
+            appendField(bytes, start, cursor)
+            if (cursor < length) {
+                consumeField()
+                fieldSize = 0
+                cursor++
             }
         }
     }
 
     fun finish() {
-        if (state != State.HEADER || field.size() != 0 || paths.isNotEmpty()) {
+        if (state != State.HEADER || fieldSize != 0 || paths.isNotEmpty()) {
             error("truncated root binary record")
         }
     }
 
+    private fun appendField(bytes: ByteArray, start: Int, end: Int) {
+        val nextSize = fieldSize + (end - start)
+        if (nextSize > MAX_FIELD_BYTES) error("root record field overflow")
+        if (nextSize > field.size) {
+            field = field.copyOf(maxOf(nextSize, field.size * 2).coerceAtMost(MAX_FIELD_BYTES))
+        }
+        bytes.copyInto(field, fieldSize, start, end)
+        fieldSize = nextSize
+    }
+
     private fun consumeField() {
-        val raw = field.toByteArray()
-        field.reset()
         when (state) {
             State.HEADER -> {
-                val header = decodeUtf8(raw)
+                val header = decodeUtf8()
                 if (!header.startsWith("B") || header.length < 2 ||
                     header.drop(1).any { !it.isDigit() }
                 ) error("malformed root batch header")
@@ -51,20 +63,20 @@ internal class RootBinaryRecordParser(
                 state = State.PATHS
             }
             State.PATHS -> {
-                val path = decodeUtf8(raw)
+                val path = decodeUtf8()
                 if (path.isEmpty() || '\u0000' in path) error("malformed root path")
                 paths.add(path)
                 if (paths.size == expected) state = State.META
             }
             State.META -> {
-                val parts = decodeUtf8(raw).split('|')
+                val parts = decodeUtf8().split('|')
                 if (parts.size != 3) error("malformed root metadata")
                 val type = parts[0]
                 if (type.isEmpty()) error("malformed root type")
                 val size = parts[1].toLongOrNull() ?: error("malformed root size")
                 val mtime = parts[2].toLongOrNull() ?: error("malformed root mtime")
-                if (size < 0 || mtime < 0) error("negative root metadata")
-                if (mtime > Long.MAX_VALUE / 1000) error("root mtime overflow")
+                if (size < 0) error("negative root size")
+                if (mtime !in Long.MIN_VALUE / 1000..Long.MAX_VALUE / 1000) error("root mtime overflow")
                 onRecord(RootBinaryRecord(paths[metadataRead], type, size, mtime * 1000))
                 metadataRead++
                 if (metadataRead == expected) {
@@ -75,10 +87,7 @@ internal class RootBinaryRecordParser(
         }
     }
 
-    private fun decodeUtf8(bytes: ByteArray): String = Charsets.UTF_8.newDecoder()
-        .onMalformedInput(CodingErrorAction.REPORT)
-        .onUnmappableCharacter(CodingErrorAction.REPORT)
-        .decode(ByteBuffer.wrap(bytes)).toString()
+    private fun decodeUtf8(): String = utf8.decode(ByteBuffer.wrap(field, 0, fieldSize)).toString()
 
     companion object {
         const val MAX_BATCH = 256

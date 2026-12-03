@@ -1,0 +1,22 @@
+name: viewfile_desktop
+description: Android 文件索引与快照的 Windows 客户端
+publish_to: none
+version: 1.4.0+5
+
+environment:
+  sdk: ^3.11.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  file_selector: ^1.0.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

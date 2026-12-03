@@ -11,14 +11,14 @@ object Fs {
     fun listDir(path: String): Map<String, Any?> {
         val tier = PrivShell.tier()
         if (isFuseBlocked(path)) {
-            return if (tier != PrivShell.Tier.NONE) rootListing(path)
+            return if (tier != PrivShell.Tier.NONE) rootListing(path, tier)
             else err("该目录受系统保护（Android 11+ 限制），需要 root 或 Shizuku 才能查看")
         }
         // 仅真 root 可读的区域（如 /data/data）：应用视角可能拿到“部分列表”
         // （只能看到自己与个别系统应用），必须直接走特权列表
         if (PrivShell.needsRealRoot(path)) {
             return when (tier) {
-                PrivShell.Tier.ROOT -> rootListing(path)
+                PrivShell.Tier.ROOT -> rootListing(path, tier)
                 PrivShell.Tier.SHIZUKU ->
                     err("该目录只有真正的 root 才能读取（Shizuku 的 shell 身份不够）")
                 PrivShell.Tier.NONE ->
@@ -31,7 +31,7 @@ object Fs {
             val kids = f.listFiles()
             if (kids != null) return ok(kids.map { fileEntryMap(it) })
         }
-        return if (tier != PrivShell.Tier.NONE) rootListing(path) else err("无权限读取该目录")
+        return if (tier != PrivShell.Tier.NONE) rootListing(path, tier) else err("无权限读取该目录")
     }
 
     /** FUSE 会隐藏内容的区域：Android 本身（data 子目录被藏）与 Android/{data,obb} */
@@ -39,8 +39,8 @@ object Fs {
         return Regex("^/storage/emulated/\\d+/Android(/(data|obb))?(/|$)").containsMatchIn(p)
     }
 
-    private fun rootListing(displayPath: String): Map<String, Any?> {
-        val raw = RootScanner.toRaw(displayPath)
+    private fun rootListing(displayPath: String, tier: PrivShell.Tier): Map<String, Any?> {
+        val raw = if (tier == PrivShell.Tier.ROOT) RootScanner.toRaw(displayPath) else displayPath
         // -r：空目录时 xargs 不执行 stat（否则报 rc=123）
         val res = PrivShell.run(
             "find ${shq(raw)} -mindepth 1 -maxdepth 1 -print0 | xargs -0 -r stat -c '%n|%F|%s|%Y' 2>/dev/null"
@@ -105,11 +105,12 @@ object Fs {
                 )
             }
         }
-        if (PrivShell.tier() == PrivShell.Tier.NONE) {
+        val tier = PrivShell.tier()
+        if (tier == PrivShell.Tier.NONE) {
             return err(if (f.exists()) "无权限读取该文件" else "文件不存在")
         }
-        val raw = RootScanner.toRaw(path)
-        if (PrivShell.needsRealRoot(raw) && PrivShell.tier() != PrivShell.Tier.ROOT) {
+        val raw = if (tier == PrivShell.Tier.ROOT) RootScanner.toRaw(path) else path
+        if (PrivShell.needsRealRoot(raw) && tier != PrivShell.Tier.ROOT) {
             return err("该位置只有真正的 root 才能读取")
         }
         val res = PrivShell.run("head -c $maxBytes ${shq(raw)} 2>/dev/null | base64")

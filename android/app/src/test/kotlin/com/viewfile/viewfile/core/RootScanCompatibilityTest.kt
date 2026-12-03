@@ -3,24 +3,34 @@ package com.viewfile.viewfile.core
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RootScanCompatibilityTest {
     @Test
-    fun boundedCommandIsAbsoluteNulSafeAndPreservesBothPipelineStatuses() {
-        val command = rootScanCommand(
-            Area("/data/media/0/Android", "/storage/emulated/0/Android", depth = 2),
-            RootScanStrategy.BOUNDED_PIPEFAIL,
-        )
-        assertTrue(command.startsWith("set -o pipefail || exit $?; "))
-        assertTrue(command.contains("/system/bin/find '/data/media/0/Android' -maxdepth 2 -print0"))
-        assertTrue(command.contains("/system/bin/xargs -0 -n 256 /system/bin/sh"))
-        assertTrue(command.contains("printf") && command.contains("B%s\\n"))
-        assertTrue(command.contains("%s\\0"))
-        assertTrue(command.contains("/system/bin/stat -c") && command.contains("%F|%s|%Y"))
-        assertFalse(command.contains("%n|"))
+    fun privilegedScanBatchesNulDelimitedPathsAndChecksThePipeline() {
+        val command = rootScanCommand(Area("/data/media/0/Android", "/storage/emulated/0/Android", 2))
+        assertTrue(command.startsWith("set -o pipefail || exit 1; "))
+        assertTrue(command.contains("/system/bin/find '/data/media/0/Android' -maxdepth 2"))
+        assertTrue(command.contains("-print0 | /system/bin/xargs -0 -r -n 256"))
+        assertTrue(command.contains("B%s\\n") && command.contains("%s\\0"))
+        assertTrue(command.contains("exec /system/bin/stat"))
         assertFalse(command.contains("2>/dev/null"))
+    }
+
+    @Test
+    fun textStatParserPreservesPathDelimitersAndConvertsTimestamps() {
+        val path = "/data/media/0/Android/中文/pipe|quote's space"
+        val file = requireNotNull(RootScanner.parseStatLine("$path|regular file|12|34"))
+        assertEquals(path, file.rawPath)
+        assertFalse(file.isDir)
+        assertEquals(12L, file.size)
+        assertEquals(34_000L, file.mtimeMs)
+
+        val directory = requireNotNull(RootScanner.parseStatLine("$path|directory|0|35"))
+        assertTrue(directory.isDir)
+        assertEquals(35_000L, directory.mtimeMs)
     }
 
     @Test
@@ -50,11 +60,14 @@ class RootScanCompatibilityTest {
     }
 
     @Test
-    fun containmentRejectsCrossAreaAndSamePrefixEvilPaths() {
-        assertTrue(RootScanner.isWithinRawRoot("/data/data/x", "/data/data"))
-        assertTrue(RootScanner.isWithinRawRoot("/data/data", "/data/data/"))
-        assertFalse(RootScanner.isWithinRawRoot("/data/dataevil/x", "/data/data"))
-        assertFalse(RootScanner.isWithinRawRoot("/data/media/0/Other", "/data/media/0/Android"))
+    fun pathMappingRemapsOnlyTheExactRootAndItsDescendants() {
+        val raw = RootScanner.RAW_MEDIA
+        val display = RootScanner.FUSE_SDCARD
+        assertEquals(display, RootScanner.toDisplay(raw))
+        assertEquals("$display/Android/x", RootScanner.toDisplay("$raw/Android/x"))
+        assertEquals("$raw/Android/x", RootScanner.toRaw("$display/Android/x"))
+        assertEquals("${raw}1/Android/x", RootScanner.toDisplay("${raw}1/Android/x"))
+        assertEquals("/data/data/x", RootScanner.toDisplay("/data/data/x"))
     }
 
     @Test
@@ -83,12 +96,11 @@ class RootScanCompatibilityTest {
     }
 
     @Test
-    fun exec126AndExplicitUnsupportedSelectCompatibilityFallbackOnly() {
-        assertTrue(shouldUseBoundedRootFallback(126, ""))
-        assertTrue(shouldUseBoundedRootFallback(1, "Argument list too long"))
-        assertTrue(shouldUseBoundedRootFallback(1, "option not supported"))
-        assertFalse(shouldUseBoundedRootFallback(2, "permission denied"))
-        assertFalse(shouldUseBoundedRootFallback(1, "find traversal failed"))
+    fun textStatParserRejectsIncompleteInvalidAndUnsupportedRecords() {
+        assertNull(RootScanner.parseStatLine("/data/data/x|regular file|12"))
+        assertNull(RootScanner.parseStatLine("/data/data/x|regular file|bad|34"))
+        assertNull(RootScanner.parseStatLine("/data/data/x|regular file|12|bad"))
+        assertNull(RootScanner.parseStatLine("/data/data/x|symbolic link|12|34"))
     }
 
     @Test

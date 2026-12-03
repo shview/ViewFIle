@@ -1,9 +1,13 @@
 import 'package:flutter/services.dart';
 
+import '../utils/index_scope_options.dart';
+
 /// 原生引擎通道封装
 class EngineApi {
   static const _m = MethodChannel('viewfile/engine');
-  static const _scanEvents = EventChannel('viewfile/scan');
+  static final _scanEvents = const EventChannel('viewfile/scan')
+      .receiveBroadcastStream()
+      .map((event) => Map<dynamic, dynamic>.from(event));
 
   Future<bool> hasPermission() async =>
       await _m.invokeMethod<bool>('hasPermission') ?? false;
@@ -41,6 +45,7 @@ class EngineApi {
         'rootIndex': rootIndex,
         'systemIndex': systemIndex,
         'deepData': deepData,
+        'indexScope': (await IndexScopeOptions.load()).toChannel(),
       }) ??
       true;
 
@@ -49,12 +54,16 @@ class EngineApi {
     bool systemIndex = false,
     bool deepData = false,
     bool compactDb = false,
-  }) => _m.invokeMethod('startScan', {
+  }) async => _m.invokeMethod('startScan', {
     'rootIndex': rootIndex,
     'systemIndex': systemIndex,
     'deepData': deepData,
     'compactDb': compactDb,
+    'indexScope': (await IndexScopeOptions.load()).toChannel(),
   });
+
+  Future<void> validateIndexScope(IndexScopeOptions options) =>
+      _m.invokeMethod<void>('validateIndexScope', {'indexScope': options.toChannel()});
 
   /// 打开 app 时的增量对账，返回 {ok, added, removed, updated, elapsedMs}
   Future<Map<String, dynamic>> startSync({
@@ -67,7 +76,7 @@ class EngineApi {
     }),
   );
 
-  /// 前台实时监听（变化→自动增量同步，结果走 scanEvents 的 synced 事件）
+  /// 前台监听的查询结果在 indexPublished 事件后可见。
   Future<void> startWatcher({
     bool rootIndex = true,
     bool deepData = false,
@@ -80,6 +89,9 @@ class EngineApi {
 
   Future<void> stopWatcher({int lifecycleIntent = 0}) =>
       _m.invokeMethod('stopWatcher', {'lifecycleIntent': lifecycleIntent});
+
+  Future<void> hintChangedDirectories(Set<String> paths) =>
+      _m.invokeMethod('hintChangedDirectories', {'paths': paths.toList()});
 
   /// limit 默认给超大值 = 不限制，全部返回
   Future<List<Map<dynamic, dynamic>>> search(
@@ -104,6 +116,7 @@ class EngineApi {
     String? category,
     bool hideDot = false,
     bool caseSensitive = false,
+    bool forExport = false,
   }) async =>
       Map<String, dynamic>.from(await _m.invokeMethod('searchStart', {
         'query': query,
@@ -113,6 +126,7 @@ class EngineApi {
         'category': ?category,
         'hideDot': hideDot,
         'caseSensitive': caseSensitive,
+        if (forExport) 'forExport': true,
       }));
 
   /// 取会话一页（默认 300 条）
@@ -127,6 +141,9 @@ class EngineApi {
           .toList() ??
       const [];
 
+  Future<void> closeSearchExport(int id) =>
+      _m.invokeMethod<void>('closeSearchExport', {'id': id});
+
   /// 会话全量路径（供“全选”等批量操作）
   Future<List<String>> searchPaths(int id) async =>
       (await _m.invokeMethod<List<dynamic>>('searchPaths', {'id': id}))
@@ -140,10 +157,15 @@ class EngineApi {
       );
 
   /// 哈希校验：{ok, md5, sha1, sha256, size, elapsedMs}
-  Future<Map<String, dynamic>> hashFile(String path) async =>
-      Map<String, dynamic>.from(
-        await _m.invokeMethod('hashFile', {'path': path}),
-      );
+  Future<Map<String, dynamic>> hashFile(
+    String path, {
+    bool reportProgress = true,
+  }) async => Map<String, dynamic>.from(
+    await _m.invokeMethod('hashFile', {
+      'path': path,
+      'reportProgress': reportProgress,
+    }),
+  );
 
   /// APK 元信息：[{path, pkg, ver}]（真包名，读 APK 头）
   Future<List<Map<dynamic, dynamic>>> apkMeta(List<String> paths) async {
@@ -204,6 +226,18 @@ class EngineApi {
         await _m.invokeMethod('rename', {'path': path, 'newName': newName}),
       );
 
+  Future<Map<String, dynamic>> previewBatchRename(
+    List<Map<String, String>> items,
+  ) async => Map<String, dynamic>.from(
+    await _m.invokeMethod('previewBatchRename', {'items': items}),
+  );
+
+  Future<Map<String, dynamic>> batchRename(
+    List<Map<String, String>> items,
+  ) async => Map<String, dynamic>.from(
+    await _m.invokeMethod('batchRename', {'items': items}),
+  );
+
   Future<Map<String, dynamic>> delete(List<String> paths) async =>
       Map<String, dynamic>.from(
         await _m.invokeMethod('delete', {'paths': paths}),
@@ -221,7 +255,5 @@ class EngineApi {
         'move': move,
       }));
 
-  Stream<Map<dynamic, dynamic>> scanEvents() => _scanEvents
-      .receiveBroadcastStream()
-      .map((e) => Map<dynamic, dynamic>.from(e));
+  Stream<Map<dynamic, dynamic>> scanEvents() => _scanEvents;
 }

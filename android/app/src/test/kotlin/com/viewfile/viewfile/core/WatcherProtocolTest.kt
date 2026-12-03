@@ -20,12 +20,38 @@ class WatcherProtocolTest {
     fun acceptsOnlyCompleteExpectedCoverageWithinCap() {
         assertTrue(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 12)))
         assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 11)))
+        assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 13)))
         assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(11, 11)))
         assertFalse(
             WatcherProtocol.coversExpected(
                 WatcherProtocol.MAX_WATCH + 1,
                 WatcherProtocol.Ready(WatcherProtocol.MAX_WATCH + 1, WatcherProtocol.MAX_WATCH)
             )
+        )
+    }
+
+    @Test
+    fun capsNativeListAndPrefersSharedHotDirectories() {
+        val root = "/storage/emulated/0"
+        val hot = "$root/Download"
+        val shared = "$root/Documents"
+        val candidates = listOf(
+            "$root/line\nbreak",
+            "/data/data/com.example/files",
+            "$root/DCIM",
+            "/data/data/com.viewfile.viewfile/databases",
+            shared,
+            hot,
+        )
+        assertEquals(
+            listOf(hot, "$root/DCIM", shared),
+            WatcherProtocol.prioritizeDirectories(candidates, setOf(hot), 3) {
+                it.startsWith("$root/")
+            },
+        )
+        assertEquals(
+            listOf(hot, "/data/data/com.example/files", "$root/DCIM", shared),
+            WatcherProtocol.prioritizeDirectories(candidates, setOf(hot), 8) { false },
         )
     }
 

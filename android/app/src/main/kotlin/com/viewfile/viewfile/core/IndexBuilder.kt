@@ -5,15 +5,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.util.Log
 import java.io.File
 
-/**
- * 全量重建器：写入独立的 index-new.db（journal=OFF、synchronous=OFF、
- * 单一事务、全程无二级索引），完成后建 UNIQUE 索引并原子 rename 顶替主库。
- *
- * id 规则：目录先于其子项插入（find 与并行扫描均保证），因此 parent_id < id
- * 恒成立——内存层据此一遍即可按 parent 链重建完整路径。
- * 根链（/、/storage、/data…）按需补建，mtime 记 0。
- */
+/** 在独立的 SQLite 代际文件中分批构建索引，发布交给 Engine。 */
 class IndexBuilder(private val context: Context, private val compact: Boolean = false) : IndexSink {
+    val name = Db.newBuildName()
     private lateinit var db: SQLiteDatabase
     private val insert = lazy {
         db.compileStatement("INSERT OR IGNORE INTO entry(parent_id,name,type,size,mtime) VALUES(?,?,?,?,?)")
@@ -28,25 +22,18 @@ class IndexBuilder(private val context: Context, private val compact: Boolean = 
 
     fun begin() {
         abandoned = false
-        deleteBuildArtifacts(context.getDatabasePath(Db.BUILD))
-        db = context.openOrCreateDatabase(Db.BUILD, Context.MODE_PRIVATE, null)
+        db = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
         // 紧凑模式：8KB 页（B 树更浅，库约小 5-8%）；建库时设置才对空库立即生效
         if (compact) db.execSQL("PRAGMA page_size=8192")
         // journal_mode 返回结果行，必须走 rawQuery（A16 起 execSQL 拒绝带返回行的语句）。
         // 实测 journal=OFF 在百万级构建时触发 SQLITE_CORRUPT，WAL 稳定且构建库用完即删
         db.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
-        db.execSQL("PRAGMA synchronous=OFF")
+        db.execSQL("PRAGMA synchronous=NORMAL")
         // temp_store=MEMORY 在百万级 CREATE INDEX 排序时触发 SQLITE_CORRUPT（实测），用默认文件排序
         db.execSQL("PRAGMA cache_size=-65536")
-        db.execSQL(
-            "CREATE TABLE entry(" +
-                    "id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, name TEXT NOT NULL," +
-                    "type INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0," +
-                    "mtime INTEGER NOT NULL DEFAULT 0)"
-        )
-        // meta 必须就位：否则顶替后主库迁移逻辑会把新库误判为旧结构而清空
-        db.execSQL("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
-        db.execSQL("INSERT OR REPLACE INTO meta(k,v) VALUES('schema','v3-parentid')")
+        Db.createSchema(db, withIndex = false)
+        db.setForeignKeyConstraintsEnabled(true)
+        db.version = 4
         db.beginTransaction()
     }
 
@@ -116,14 +103,14 @@ class IndexBuilder(private val context: Context, private val compact: Boolean = 
         return pid
     }
 
-    class Stats(val files: Int, val dirs: Int, val commitMs: Long, val indexMs: Long, val swapMs: Long)
+    class Stats(val files: Int, val dirs: Int, val commitMs: Long, val indexMs: Long)
 
     data class AbandonReport(val transactionEnded: Boolean, val deleted: Int, val errors: Int)
 
     /** 扫描失败时回滚活动事务、关闭句柄并 best-effort 删除构建库全部 sidecar。 */
     fun abandon(): AbandonReport {
         if (abandoned) {
-            val cleanup = deleteBuildArtifacts(context.getDatabasePath(Db.BUILD))
+            val cleanup = deleteBuildArtifacts(context.getDatabasePath(name))
             return AbandonReport(false, cleanup.deleted, cleanup.errors)
         }
         abandoned = true
@@ -151,62 +138,37 @@ class IndexBuilder(private val context: Context, private val compact: Boolean = 
                 Log.w("ViewFile/Build", "abandon db close failed: ${t.message}")
             }
         }
-        val cleanup = deleteBuildArtifacts(context.getDatabasePath(Db.BUILD))
+        val cleanup = deleteBuildArtifacts(context.getDatabasePath(name))
         deleted += cleanup.deleted
         errors += cleanup.errors
         Log.i("ViewFile/Build", "abandon endedTx=$ended deleted=$deleted errors=$errors")
         return AbandonReport(ended, deleted, errors)
     }
 
-    /** 提交事务→建索引→原子替换主库。onSwapped(null) 时 Engine 应关闭旧连接。 */
-    fun finishAndSwap(onSwapped: (SQLiteDatabase?) -> Unit): Stats {
+    /** 完成并校验候选库；活动指针仍指向上一代。 */
+    fun finish(scanConfig: String, indexScope: IndexScope = IndexScope.DEFAULT): Stats {
         val t1 = System.currentTimeMillis()
+        Db.setMeta(db, "scan_cfg", scanConfig)
+        Db.setMeta(db, "index_scope", indexScope.toStorage())
         db.setTransactionSuccessful()
         db.endTransaction()
         val commitMs = System.currentTimeMillis() - t1
 
         val t2 = System.currentTimeMillis()
-        db.rawQuery("PRAGMA synchronous=NORMAL", null).use { it.moveToFirst() }
-        db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
-        try {
-            db.execSQL("CREATE UNIQUE INDEX idx_entry_parent_name ON entry(parent_id, name)")
-        } catch (t: Throwable) {
-            // 诊断：找出重复 (parent_id, name) 样本
-            db.rawQuery(
-                "SELECT parent_id, name, COUNT(*) c FROM entry GROUP BY parent_id, name HAVING c>1 LIMIT 5", null
-            ).use { c ->
-                val sb = StringBuilder()
-                while (c.moveToNext()) sb.append("[pid=${c.getLong(0)} name=${c.getString(1)} x${c.getInt(2)}] ")
-                Log.e("ViewFile/Build", "dup samples: $sb")
+        if (insert.isInitialized()) insert.value.close()
+        Db.createParentIndex(db)
+        db.rawQuery("PRAGMA quick_check(1)", null).use { cursor ->
+            check(cursor.moveToFirst() && cursor.getString(0) == "ok") {
+                "New index failed SQLite quick_check"
             }
-            throw t
         }
+        Db.checkpoint(db)
         db.close()
         val indexMs = System.currentTimeMillis() - t2
-
-        val t3 = System.currentTimeMillis()
-        val main = context.getDatabasePath(Db.MAIN)
-        val build = context.getDatabasePath(Db.BUILD)
-        for (suffix in listOf("-wal", "-shm")) {
-            val f = File(build.path + suffix)
-            if (f.exists()) f.delete()
-        }
-        // 清掉主库及 WAL/SHM 残留后原子改名顶替
-        onSwapped(null)  // 先让 Engine 关闭旧连接（旧 inode 由系统回收）
-        for (suffix in listOf("", "-wal", "-shm", "-journal")) {
-            val f = File(main.path + suffix)
-            if (f.exists()) f.delete()
-        }
-        if (!build.renameTo(main)) {
-            throw IllegalStateException("index swap failed")
-        }
-        val fresh = Db.openDb(context)
-        onSwapped(fresh)
-        val swapMs = System.currentTimeMillis() - t3
-        Log.i("ViewFile/Build",
-            "build: $files files + $dirs dirs, commit ${commitMs}ms, index ${indexMs}ms, swap ${swapMs}ms")
-        return Stats(files, dirs, commitMs, indexMs, swapMs)
+        Log.i("ViewFile/Build", "candidate +$files files +$dirs dirs, commit=$commitMs ms, index=$indexMs ms")
+        return Stats(files, dirs, commitMs, indexMs)
     }
+
 }
 
 internal fun buildArtifacts(build: File): List<File> =

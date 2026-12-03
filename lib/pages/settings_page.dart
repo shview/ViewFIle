@@ -3,6 +3,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/engine_api.dart';
 import '../theme.dart';
+import '../utils/index_scope_options.dart';
+import 'index_scope_page.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -75,6 +77,16 @@ class _SettingsPageState extends State<SettingsPage>
       _hasPerm = ok;
       _permChecking = false;
     });
+  }
+
+  Future<void> _editIndexScope() async {
+    final initial = await IndexScopeOptions.load();
+    if (!mounted) return;
+    final scope = await Navigator.push<IndexScopeOptions>(
+      context,
+      MaterialPageRoute(builder: (_) => IndexScopePage(initial: initial)),
+    );
+    if (mounted && scope != null) setState(() => _dirty = true);
   }
 
   Future<void> _save(String key, Object value) async {
@@ -289,6 +301,13 @@ class _SettingsPageState extends State<SettingsPage>
               ),
             ),
             const _SectionHeader('特权层级与索引范围'),
+            ListTile(
+              leading: const Icon(Icons.folder_open_outlined),
+              title: const Text('索引目录与排除规则'),
+              subtitle: const Text('选择共享目录，按路径或扩展名排除'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _editIndexScope,
+            ),
             ListTile(
               leading: const Icon(Icons.key),
               title: const Text('root（T3 · 全盘）'),

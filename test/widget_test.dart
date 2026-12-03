@@ -26,7 +26,7 @@ void main() {
 
   test('索引载入结果区分普通空库与内存保护重置', () {
     expect(classifyIndexLoad(-1), IndexLoadDisposition.rebuildCompact);
-    expect(classifyIndexLoad(0), IndexLoadDisposition.rebuildConfigured);
+    expect(classifyIndexLoad(0), IndexLoadDisposition.ready);
     expect(classifyIndexLoad(42), IndexLoadDisposition.ready);
   });
 }

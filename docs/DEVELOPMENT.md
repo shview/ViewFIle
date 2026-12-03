@@ -10,6 +10,16 @@ Android 平台的即时文件搜索引擎 + 文件管理器，对标 Windows 上
 
 ---
 
+## 当前同步链路（V4）
+
+- V4 使用独立数据库代次，构建、校验并完成 WAL checkpoint 后切换活动索引。升级读取当前配置重新扫描，书签和偏好继续保留。
+- 全量重建的特权目录由打包的 `libvfscan.so` 逐区扫描，通过原有 NUL 分隔协议流式入库。辅助程序无法启动且未输出记录时，走 shell 扫描。`ViewFile/Scan` 的各区耗时附带 `walker=native` 或 `walker=shell`。
+- 前台变更走按目录对账。共享存储和特权目录独立采集，单个 SQLite 写入线程提交有效批次。应用内文件操作完成后以及返回前台时，会主动提交相关目录。
+- 原生监听优先挂载常用共享目录和可用索引目录，每次最多申请 32,768 个 watch，只读取系统限额。覆盖不足时，MediaStore 与前台轮询补扫共享目录，并低频采样未被监听的特权目录。前台覆盖率通过日志中的申请数、成功数和索引目录总数观察。
+- 内存 SoA 发布之后才发送带版本的 `indexPublished`。Flutter 通过一条共享事件流更新主页和搜索页。可用 [ViewFile ADB MCP](../tools/adb-mcp/README.md) 对照监听、对账与索引发布日志。
+
+以下历史记录保留原版本的数据与限制。
+
 ## 1. 项目状态（2026-08-21 深夜，21 个提交）
 
 ### 1.1 能力矩阵
@@ -301,6 +311,8 @@ md5sum build/app/outputs/flutter-apk/app-release.apk          # 本地对比
 - Shizuku 授权：`adb shell pm grant com.viewfile.viewfile moe.shizuku.manager.permission.API_V23`
 
 ### 3.4 调试通道
+
+本机 ADB 调试可通过 [ViewFile ADB MCP](../tools/adb-mcp/README.md) 读取设备状态、应用日志和共享存储路径元数据。
 
 | logcat 标签 | 内容 |
 |---|---|

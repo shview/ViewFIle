@@ -6,55 +6,129 @@ import android.util.Log
 import java.io.File
 
 /**
- * 索引库 v3：entry(id, parent_id, name, type, size, mtime)。
- * 路径不再落库（v2 重复存 path+parent 是库体积的主因，135 万条要 600MB+），
- * 显示路径由内存层按 parent 链反推。UNIQUE(parent_id,name) 天然覆盖
- * “按目录取子项”查询，不另建索引；名称搜索全在内存。
- *
- * 全量重建在独立的 index-new.db 进行（journal=OFF、无二级索引写入、
- * 完成后建索引并原子 rename 顶替 index.db），主库不再出现巨型 WAL。
+ * V4 可重建索引。路径由 parent 链还原；目录对账水位独立于展示用 mtime。
+ * 每个版本有独立的 SQLite 文件与 WAL，活动文件由原子指针选择。
  */
 object Db {
     private const val TAG = "ViewFile/Db"
-    const val MAIN = "index.db"
-    const val BUILD = "index-new.db"
-    private const val SCHEMA = "v3-parentid"
+    const val MAIN = "index-v4-bootstrap.db"
+    private const val SCHEMA = "v4-parentid-directory-state"
+    private val generationName = Regex("index-v4-[0-9a-f-]{36}\\.db")
 
     private const val ENTRY_SQL =
-        "CREATE TABLE entry(" +
+        "CREATE TABLE IF NOT EXISTS entry(" +
                 "id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, name TEXT NOT NULL," +
                 "type INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0," +
                 "mtime INTEGER NOT NULL DEFAULT 0)"
 
-    fun openDb(context: Context, name: String = MAIN): SQLiteDatabase {
-        val db = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
-        if (name == MAIN) {
-            pragma(db, "PRAGMA journal_mode=WAL")
-            db.execSQL("PRAGMA synchronous=NORMAL")
-            migrate(db)
-        }
-        return db
+    private fun pointer(context: Context) =
+        android.util.AtomicFile(context.getDatabasePath("index-v4.active"))
+
+    @Synchronized
+    private fun activeName(context: Context): String = try {
+        pointer(context).readFully().toString(Charsets.UTF_8).trim()
+            .takeIf { generationName.matches(it) && context.getDatabasePath(it).isFile } ?: MAIN
+    } catch (_: java.io.IOException) {
+        MAIN
     }
 
-    /** 主库文件总大小（db+wal+shm），供压缩估算 */
-    fun sizeBytes(context: Context): Long {
-        val main = context.getDatabasePath(MAIN)
-        var total = 0L
-        for (suffix in listOf("", "-wal", "-shm")) {
-            val f = File(main.path + suffix)
-            if (f.exists()) total += f.length()
-        }
-        return total
-    }
-
-    /** VACUUM 压缩；pageSize 非空时切换页大小（VACUUM 时重写全库生效） */
-    fun vacuum(context: Context, pageSize: Int?): Map<String, Any?> {
+    fun openActiveOrBootstrap(context: Context): SQLiteDatabase {
+        val name = activeName(context)
         return try {
-            val db = openDb(context)
+            openDb(context, name)
+        } catch (t: android.database.sqlite.SQLiteException) {
+            Log.w(TAG, "active cache is unreadable, rebuild required", t)
+            context.deleteDatabase(MAIN)
+            openDb(context, MAIN)
+        } catch (t: IllegalStateException) {
+            Log.w(TAG, "active cache has invalid schema, rebuild required", t)
+            context.deleteDatabase(MAIN)
+            openDb(context, MAIN)
+        }
+    }
+
+    fun newBuildName(): String = "index-v4-" + java.util.UUID.randomUUID() + ".db"
+
+    fun openDb(context: Context, name: String = activeName(context)): SQLiteDatabase {
+        val db = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
+        try {
+            db.setForeignKeyConstraintsEnabled(true)
+            check(db.enableWriteAheadLogging()) { "Unable to enable V4 index WAL" }
+            db.execSQL("PRAGMA synchronous=NORMAL")
+            if (name == MAIN && db.version == 0) {
+                createSchema(db, withIndex = true)
+                db.version = 4
+            }
+            check(db.version == 4 && getMeta(db, "schema") == SCHEMA) { "Invalid V4 index: $name" }
+            return db
+        } catch (t: Throwable) {
+            db.close()
+            throw t
+        }
+    }
+
+    internal fun createSchema(db: SQLiteDatabase, withIndex: Boolean) {
+        db.execSQL(ENTRY_SQL)
+        db.execSQL("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS dir_sync(" +
+                "id INTEGER PRIMARY KEY REFERENCES entry(id) ON DELETE CASCADE," +
+                "listed_mtime INTEGER NOT NULL)")
+        setMeta(db, "schema", SCHEMA)
+        if (withIndex) createParentIndex(db)
+    }
+
+    internal fun createParentIndex(db: SQLiteDatabase) {
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_entry_parent_name ON entry(parent_id,name)")
+    }
+
+    internal fun checkpoint(db: SQLiteDatabase) {
+        db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { cursor ->
+            check(cursor.moveToFirst() && cursor.getInt(0) == 0 &&
+                    cursor.getInt(1) == cursor.getInt(2)) { "Index WAL checkpoint failed" }
+        }
+    }
+
+    /** 引擎在单写线程上验证新库和快照后调用，旧库无需先关闭或删除。 */
+    @Synchronized
+    fun activate(context: Context, name: String) {
+        check(generationName.matches(name))
+        val active = pointer(context)
+        val stream = active.startWrite()
+        try {
+            stream.write(name.toByteArray(Charsets.UTF_8))
+            active.finishWrite(stream)
+        } catch (t: Throwable) {
+            active.failWrite(stream)
+            throw t
+        }
+        check(activeName(context) == name) { "Index generation activation failed" }
+    }
+
+    /** 清除已失效的 app 索引缓存。 */
+    fun cleanObsolete(context: Context, keep: String, cleanLegacy: Boolean) {
+        val files = context.getDatabasePath(keep).parentFile?.listFiles() ?: return
+        val legacy = if (cleanLegacy) setOf("index.db", "index-new.db") else emptySet()
+        val names = files.map {
+            it.name.removeSuffix("-wal").removeSuffix("-shm").removeSuffix("-journal")
+        }.toSet()
+        for (name in names) {
+            if (name != keep && (generationName.matches(name) || name == MAIN || name in legacy)) {
+                context.deleteDatabase(name)
+            }
+        }
+    }
+
+    fun sizeBytes(context: Context): Long {
+        val main = context.getDatabasePath(activeName(context))
+        return listOf("", "-wal", "-shm").sumOf { File(main.path + it).length() }
+    }
+
+    fun vacuum(db: SQLiteDatabase, context: Context, pageSize: Int?): Map<String, Any?> {
+        return try {
             val t0 = System.currentTimeMillis()
             if (pageSize != null) db.execSQL("PRAGMA page_size=$pageSize")
             db.execSQL("VACUUM")
-            db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+            checkpoint(db)
             mapOf(
                 "ok" to true,
                 "elapsedMs" to (System.currentTimeMillis() - t0),
@@ -64,35 +138,6 @@ object Db {
             mapOf("ok" to false, "error" to (t.message ?: t.toString()))
         }
     }
-
-    private fun migrate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
-        if (getMeta(db, "schema") == SCHEMA) {
-            db.execSQL("CREATE TABLE IF NOT EXISTS entry(" + entryCols() + ")")
-            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_entry_parent_name ON entry(parent_id, name)")
-            return
-        }
-        Log.i(TAG, "schema upgrade -> $SCHEMA (index will be rebuilt)")
-        db.beginTransaction()
-        try {
-            db.execSQL("DROP TABLE IF EXISTS files")
-            db.execSQL("DROP TABLE IF EXISTS files_staging")
-            db.execSQL("DROP TABLE IF EXISTS entry")
-            db.execSQL("DELETE FROM meta")
-            db.execSQL(ENTRY_SQL)
-            db.execSQL("CREATE UNIQUE INDEX idx_entry_parent_name ON entry(parent_id, name)")
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        setMeta(db, "schema", SCHEMA)
-        pragma(db, "PRAGMA wal_checkpoint(TRUNCATE)")
-    }
-
-    private fun entryCols() =
-        "id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, name TEXT NOT NULL," +
-                "type INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0," +
-                "mtime INTEGER NOT NULL DEFAULT 0"
 
     private fun pragma(db: SQLiteDatabase, sql: String) {
         db.rawQuery(sql, null).use { it.moveToFirst() }
@@ -107,16 +152,12 @@ object Db {
         db.execSQL("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", arrayOf(key, value))
     }
 
-    /** 索引超内存预算/损坏时的自愈：废弃索引，下次自动按当前配置重建 */
+    /** 标成待重建，继续保留上一代数据库直到新一代完成。 */
     fun resetForRebuild(db: SQLiteDatabase) {
         try {
-            db.execSQL("DROP TABLE IF EXISTS entry")
-            db.execSQL("CREATE TABLE entry(" + entryCols() + ")")
-            db.execSQL("CREATE UNIQUE INDEX idx_entry_parent_name ON entry(parent_id, name)")
             db.execSQL("DELETE FROM meta WHERE k='scan_cfg'")
-            pragma(db, "PRAGMA wal_checkpoint(TRUNCATE)")
         } catch (t: Throwable) {
-            Log.w(TAG, "reset failed: ${t.message}")
+            Log.w(TAG, "mark for rebuild failed: " + t.message)
         }
     }
 

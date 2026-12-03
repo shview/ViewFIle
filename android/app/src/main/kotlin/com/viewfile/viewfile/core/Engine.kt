@@ -5,15 +5,20 @@ import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 引擎单例：数据库连接、内存索引、两类后台线程。
- * scanExec 串行承载扫描/载入/同步/换库/文件写，searchExec 只读已发布快照。
+ * scanExec 串行提交活动索引写入，读盘和候选库构建各用独立队列。
+ * searchExec 只读取已发布的内存快照。
  */
 object Engine {
     enum class State { IDLE, SCANNING, SYNCING, READY }
@@ -38,6 +43,156 @@ object Engine {
     private lateinit var appContext: Context
     private val scanExec = Executors.newSingleThreadExecutor { r -> Thread(r, "vf-scan") }
     private val searchExec = Executors.newSingleThreadExecutor { r -> Thread(r, "vf-search") }
+    private val browseExec = Executors.newSingleThreadExecutor { r -> Thread(r, "vf-browse") }
+    private val buildExec = Executors.newSingleThreadExecutor { r -> Thread(r, "vf-build") }
+    private val sharedProbeExec = Executors.newSingleThreadExecutor { r -> Thread(r, "vf-sync-shared") }
+    private val sharedDirtyGeneration = AtomicLong()
+    private val privilegedProbeExec = Executors.newSingleThreadExecutor { r -> Thread(r, "vf-sync-root") }
+    private val activeGeneration = AtomicLong()
+    private val operationSequence = AtomicLong()
+    private val syncCount = AtomicInteger()
+    private val hintLock = Any()
+    private var hintSequence = 0L
+    private var hintFloor = 0L
+    private val recentHints = LinkedHashMap<String, Long>()
+    private val indexRevision = AtomicLong()
+    private var publishedGeneration = 0L
+    private var publishedScopeUsable = false
+    private var publishedHasScanConfig = false
+    private val desktopEpochPrefix by lazy { UUID.randomUUID().toString().replace("-", "") }
+    private var desktopFeed: DesktopIndexFeed? = null
+    private var desktopClock = 0L
+    private var desktopCapture: DesktopDbCapture? = null // scanExec only
+    private var desktopCaptureFailed: SQLiteDatabase? = null // scanExec only
+    private var desktopExportRevision: Long? = null
+    private val publicationListeners = CopyOnWriteArrayList<(Map<String, Any?>) -> Unit>()
+
+    fun addIndexPublicationListener(listener: (Map<String, Any?>) -> Unit) {
+        publicationListeners.addIfAbsent(listener)
+    }
+
+    fun removeIndexPublicationListener(listener: (Map<String, Any?>) -> Unit) {
+        publicationListeners.remove(listener)
+    }
+
+    private fun publish(prepared: SearchIndex.Snapshot, reason: String): Int {
+        val entries: Int
+        val revision: Long
+        val generation = activeGeneration.get()
+        val captureAvailable = if (desktopWatching) ensureDesktopCapture() else false
+        synchronized(sessionLock) {
+            entries = index.publish(prepared)
+            sessions.clear()
+            publishedGeneration = generation
+            publishedScopeUsable = activeIndexConfig.usableScope
+            publishedHasScanConfig = activeIndexConfig.fingerprint != null
+            revision = indexRevision.incrementAndGet()
+            desktopFeed?.publish(desktopEpoch(), prepared.soa, publishedScopeUsable,
+                publishedHasScanConfig, captureAvailable)
+            sessionLock.notifyAll()
+        }
+        val event = mapOf("type" to "indexPublished", "revision" to revision,
+            "entries" to entries, "reason" to reason)
+        Log.i("ViewFile/Scan", "index published revision=$revision entries=$entries reason=$reason")
+        for (listener in publicationListeners) {
+            runCatching { listener(event) }.onFailure { Log.w("ViewFile/Scan", "index listener failed", it) }
+        }
+        return entries
+    }
+
+    private fun desktopEpoch() = desktopEpochPrefix + publishedGeneration.toString(16).padStart(16, '0')
+
+    internal fun withDesktopIndexFrame(
+        epoch: String?, revision: Long?, waitMs: Long, send: (DesktopIndexFrame) -> Unit,
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + waitMs.coerceIn(0L, 1500L)
+        val (frame, refreshBaseline) = synchronized(sessionLock) {
+            fun current() = desktopFeed?.frame(epoch, revision) ?: DesktopIndexFrame("waiting", "", 0)
+            var ready = current()
+            while (ready.mode == "same") {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) break
+                sessionLock.wait(remaining)
+                ready = current()
+            }
+            if (ready.rows != null) desktopExportRevision = indexRevision.get()
+            ready to (desktopFeed?.shouldRefreshBaseline(ready) == true)
+        }
+        if (refreshBaseline) scanExec.execute {
+            if (reloadRequired) scheduleSyncReload(forceDesktopBaseline = true)
+        }
+        try {
+            send(frame)
+        } finally {
+            if (frame.rows != null) {
+                synchronized(sessionLock) { desktopExportRevision = null }
+                scanExec.execute { if (reloadRequired) scheduleSyncReload() }
+            }
+        }
+    }
+
+    private fun ensureDesktopCapture(): Boolean {
+        if (desktopCapture?.db === db) return true
+        closeDesktopCapture()
+        if (desktopCaptureFailed === db) return false
+        val capture = DesktopDbCapture(db)
+        try {
+            capture.install()
+        } catch (e: RuntimeException) {
+            desktopCaptureFailed = db
+            Log.w("ViewFile/Desktop", "Desktop commit tracking unavailable", e)
+            return false
+        }
+        desktopCapture = capture
+        desktopCaptureFailed = null
+        return true
+    }
+
+    private fun closeDesktopCapture() {
+        val capture = desktopCapture ?: return
+        desktopCapture = null
+        runCatching { capture.close() }.onFailure {
+            Log.w("ViewFile/Desktop", "Could not remove commit tracking", it)
+        }
+    }
+
+    /** Called by the index writer after the entry transaction commits. */
+    private fun publishDesktopCommit(): Boolean {
+        val capture = desktopCapture ?: return false
+        if (!desktopWatching) return false
+        val start = SystemClock.elapsedRealtime()
+        val commit = try {
+            capture.drain()
+        } catch (e: RuntimeException) {
+            Log.w("ViewFile/Desktop", "Could not read committed index changes", e)
+            desktopCaptureFailed = db
+            closeDesktopCapture()
+            null
+        }
+        if (commit?.rows?.isEmpty() == true) return false
+        val revision = synchronized(sessionLock) {
+            val feed = desktopFeed ?: return@synchronized null
+            val next = if (commit == null) {
+                feed.invalidate()
+                null
+            } else feed.committed(commit.rows, commit.countDelta)
+            sessionLock.notifyAll()
+            next
+        }
+        if (revision != null) {
+            Log.i("ViewFile/Desktop", "committed revision=$revision rows=${commit?.rows?.size} " +
+                "elapsedMs=${SystemClock.elapsedRealtime() - start}")
+        }
+        return true
+    }
+
+    private fun reload(reason: String): Int {
+        val start = SystemClock.elapsedRealtime()
+        val prepared = index.prepare(db)
+        loadMs = SystemClock.elapsedRealtime() - start
+        return publish(prepared, reason)
+    }
+
 
     // 主库连接不创建占位库：MainActivity 在注册任何 channel handler 前先调用 init。
     // init 真正幂等，不会关闭仍可能被后台任务使用的现有连接；全量重建时另行换库。
@@ -46,12 +201,43 @@ object Engine {
     lateinit var db: SQLiteDatabase
         private set
 
+    private data class ActiveIndexConfig(
+        val scope: IndexScope,
+        val fingerprint: String?,
+        val usableScope: Boolean = true,
+    ) {
+        val rootEnabled get() = boolean("root")
+        val deepData get() = boolean("deep")
+        val tier get() = fingerprint?.substringAfter("tier=", "")?.substringBefore(',')
+            ?.let { name -> PrivShell.Tier.entries.firstOrNull { it.name == name } }
+
+        private fun boolean(name: String) =
+            fingerprint?.substringAfter("$name=", "")?.substringBefore(',')?.toBooleanStrictOrNull()
+    }
+
+    @Volatile private var activeIndexConfig = ActiveIndexConfig(IndexScope.DEFAULT, null)
+
     @Synchronized
     fun init(ctx: Context) {
         if (this::db.isInitialized) return
         appContext = ctx.applicationContext
         // 仅在成功返回后 lateinit 才进入 initialized 状态；open 失败可由后续 init 重试。
-        db = Db.openDb(appContext)
+        val opened = Db.openActiveOrBootstrap(appContext)
+        activeIndexConfig = try {
+            ActiveIndexConfig(
+                IndexScope.fromStorage(Db.getMeta(opened, "index_scope")), Db.getMeta(opened, "scan_cfg"),
+            )
+        } catch (e: IllegalArgumentException) {
+            Log.w("ViewFile/Db", "active index scope is invalid, rebuild required", e)
+            Db.resetForRebuild(opened)
+            ActiveIndexConfig(IndexScope.DEFAULT, null, usableScope = false)
+        }
+        db = opened
+        val keep = File(opened.path).name
+        if (keep != Db.MAIN) {
+            runCatching { Db.cleanObsolete(appContext, keep, cleanLegacy = true) }
+                .onFailure { Log.w("ViewFile/Db", "index cleanup failed", it) }
+        }
     }
 
     /** APK 中以 lib*.so 名称打包、实际作为可执行 helper 使用的原生程序。 */
@@ -72,6 +258,8 @@ object Engine {
     fun stats(): Map<String, Any?> = mapOf(
         "state" to state.name,
         "entries" to index.size(),
+        "indexRevision" to indexRevision.get(),
+        "syncing" to (syncCount.get() > 0),
         "lastScanEntries" to lastScan?.let { it.files + it.dirs },
         "lastScanMs" to lastScan?.elapsedMs,
         "lastScanAt" to lastScanAt,
@@ -84,26 +272,47 @@ object Engine {
 
     /** VACUUM 压缩主库（串行在 scanExec，避免与写冲突）；pageSize 用于切换页大小 */
     fun vacuumAsync(pageSize: Int?, cb: (Map<String, Any?>) -> Unit) {
-        scanExec.execute { cb(Db.vacuum(appContext, pageSize)) }
+        scanExec.execute {
+            val hadCapture = desktopCapture != null
+            if (hadCapture) closeDesktopCapture()
+            val result = Db.vacuum(db, appContext, pageSize)
+            if (hadCapture && desktopWatching && !ensureDesktopCapture()) {
+                synchronized(sessionLock) {
+                    desktopFeed?.invalidate()
+                    sessionLock.notifyAll()
+                }
+                scheduleSyncReload()
+            }
+            cb(result)
+        }
     }
 
     /** 配置指纹是否与上次扫描一致（root 开关变化时提示重扫）；排队后台执行避免与载入争抢连接 */
-    fun needsRescanAsync(rootIndex: Boolean, systemIndex: Boolean, deepData: Boolean, cb: (Boolean) -> Unit) {
-        scanExec.execute { cb(needsRescan(rootIndex, systemIndex, deepData)) }
+    fun needsRescanAsync(
+        rootIndex: Boolean, systemIndex: Boolean, deepData: Boolean,
+        scope: IndexScope = IndexScope.DEFAULT, cb: (Boolean) -> Unit,
+    ) {
+        scanExec.execute { cb(needsRescan(rootIndex, systemIndex, deepData, scope)) }
     }
 
-    fun needsRescan(rootIndex: Boolean, systemIndex: Boolean, deepData: Boolean): Boolean {
+    fun needsRescan(
+        rootIndex: Boolean, systemIndex: Boolean, deepData: Boolean,
+        scope: IndexScope = IndexScope.DEFAULT,
+    ): Boolean {
+        if (!activeIndexConfig.usableScope) return true
         val cur = Db.getMeta(db, "scan_cfg") ?: return true
-        return cur != scanFingerprint(rootIndex, systemIndex, deepData)
+        return cur != scanFingerprint(rootIndex, systemIndex, deepData, PrivShell.tier(), scope)
     }
 
-    /** FUSE 走查需跳过的子树（由 root 管道提供完整视图） */
-    private fun fuseSkip(rootIndex: Boolean, areas: List<Area>): Set<String> =
-        if (rootIndex && areas.any { it.display == "/storage/emulated/0/Android" })
-            setOf("/storage/emulated/0/Android") else emptySet()
+    /** Privileged scanning owns these shared subtrees. */
+    private fun fuseSkip(areas: List<Area>): Set<String> = areas.mapNotNullTo(HashSet()) {
+        it.display.takeIf { path -> IndexScope.contains(RootScanner.FUSE_SDCARD, path) }
+    }
 
-    private fun scanFingerprint(rootIndex: Boolean, systemIndex: Boolean, deepData: Boolean) =
-        "root=$rootIndex,sys=$systemIndex,deep=$deepData,tier=${PrivShell.tier()}"
+    private fun scanFingerprint(
+        rootIndex: Boolean, systemIndex: Boolean, deepData: Boolean,
+        tier: PrivShell.Tier, scope: IndexScope,
+    ) = "root=$rootIndex,sys=$systemIndex,deep=$deepData,tier=$tier" + scope.fingerprintSuffix()
 
     /**
      * 已有索引则载入内存；返回条目数，-1 = 库超内存预算已自愈重置（调用方
@@ -128,9 +337,9 @@ object Engine {
                     cb(-1)
                     return@execute
                 }
-                val t0 = System.currentTimeMillis()
-                val n = index.load(db).also { session = null } // 新快照发布：旧会话（钉住旧 SoA）立即失效
-                loadMs = System.currentTimeMillis() - t0
+                val n = if (count > 0 && index.size() == count && state == State.READY) {
+                    index.size()
+                } else reload("load")
                 if (n > 0 && state == State.IDLE) state = State.READY
                 Log.i("ViewFile/Scan", "index loaded: $n entries in ${loadMs}ms")
                 cb(n)
@@ -142,112 +351,127 @@ object Engine {
         }
     }
 
-    /**
-     * 全量重建（v3）：并行 FUSE 扫描 + root 管道 → IndexBuilder 写独立
-     * index-new.db（journal=OFF 单事务）→ 建索引 → 原子 rename 顶替主库。
-     */
+    /** 构建使用独立文件和线程；校验通过后在活动库写线程上切换版本。 */
     fun scanAsync(
         rootIndex: Boolean,
         systemIndex: Boolean,
         deepData: Boolean,
         compactDb: Boolean = false,
+        scope: IndexScope = IndexScope.DEFAULT,
         onProgress: (files: Int, dirs: Int, current: String) -> Unit,
         onDone: (Result?, String?) -> Unit
     ) {
+        if (!pendingScanRequests.compareAndSet(0, 1)) {
+            onDone(null, "扫描已在进行中")
+            return
+        }
         cancelWatcherSettleForManualWork("scan")
-        // 前置检查（含 su 探测，最长数秒）全部后台执行，避免阻塞主线程触发 ANR。
-        // scanRequested 让排队中的同步立即让位（单线程队列里同步可能占住几十秒）
-        pendingScanRequests.incrementAndGet()
-        scanExec.execute {
-            if (!File("/storage/emulated/0").canRead()) {
-                pendingScanRequests.decrementAndGet()
-                onDone(null, "无法读取外部存储（缺少“所有文件访问”权限）")
-                return@execute
-            }
-            if (state == State.SCANNING) {
-                pendingScanRequests.decrementAndGet()
-                onDone(null, "扫描已在进行中")
-                return@execute
-            }
-            rootGranted = SuShell.getAvailable(refresh = true)
-            ShizukuShell.getAvailable(refresh = true)
-            state = State.SCANNING
+        val buildHintStart = synchronized(hintLock) { hintSequence }
+        buildExec.execute {
+            var activated = false
             val builder = IndexBuilder(appContext, compactDb)
-            var swapAttempted = false
             try {
+                check(File(RootScanner.FUSE_SDCARD).canRead()) {
+                    "无法读取外部存储（缺少“所有文件访问”权限）"
+                }
                 val t0 = System.currentTimeMillis()
+                state = State.SCANNING
+                rootGranted = SuShell.getAvailable(refresh = true)
+                ShizukuShell.getAvailable(refresh = true)
                 builder.begin()
                 var files = 0
                 var dirs = 0
-
-                val fuseRoots = mutableListOf("/storage/emulated/0")
+                val tier = PrivShell.tier()
+                val areas = if (rootIndex) scope.restrictPrivilegedAreas(rootAreas(deepData, tier)) else emptyList()
+                val fuseRoots = scope.sharedRoots.toMutableList()
                 if (systemIndex) fuseRoots += listOf("/system", "/vendor", "/product", "/odm")
-                // Android 子树改由 root 管道覆盖（FUSE 视图残缺且会重复入库）
-                val skip = fuseSkip(rootIndex, rootAreas(deepData))
+                val skip = fuseSkip(areas)
                 for (root in fuseRoots) {
-                    val t1 = System.currentTimeMillis()
-                    val c = Scanner().scanInto(builder, root, skip) { f, d, cur ->
-                        onProgress(files + f, dirs + d, cur)
+                    if (root in skip || !scope.allowsDirectory(root)) continue
+                    val start = System.currentTimeMillis()
+                    val count = Scanner().scanInto(builder, root, skip, scope) { f, d, path ->
+                        onProgress(files + f, dirs + d, path)
                     }
-                    files += c.files
-                    dirs += c.dirs
-                    logScanDone(root, c.files, c.dirs, System.currentTimeMillis() - t1)
+                    files += count.files
+                    dirs += count.dirs
+                    logScanDone(root, count.files, count.dirs, System.currentTimeMillis() - start)
                 }
-
-                var withRoot = false
-                // root 区域按特权层级决定：ROOT 全量，SHIZUKU 仅 Android 区+tmp
-                val areas = rootAreas(deepData)
-                if (rootIndex && areas.isNotEmpty()) {
-                    withRoot = true
-                    val rc = RootScanner().scanInto(builder, areas) { area, f, d ->
-                        onProgress(files + f, dirs + d, area)
+                if (areas.isNotEmpty()) {
+                    val nativeScanner = appContext.applicationInfo.nativeLibraryDir
+                        ?.let { File(it, "libvfscan.so") }?.takeIf { it.canExecute() }?.absolutePath
+                    RootScanner(nativeScanner).scanInto(builder, areas, scope) { path, f, d ->
+                        onProgress(files + f, dirs + d, path)
                     }
-                    files += rc.files
-                    dirs += rc.dirs
                 }
-
-                swapAttempted = true
-                val st = builder.finishAndSwap { fresh ->
-                    if (fresh != null) {
+                val fingerprint = scanFingerprint(rootIndex, systemIndex, deepData, tier, scope)
+                val built = builder.finish(fingerprint, scope)
+                // Candidate reads are independent from active DB writers and searches.
+                val fresh = Db.openDb(appContext, builder.name)
+                try {
+                    val start = SystemClock.elapsedRealtime()
+                    val prepared = index.prepare(fresh)
+                    val preparedMs = SystemClock.elapsedRealtime() - start
+                    scanExec.submit {
+                        Db.activate(appContext, builder.name)
+                        val previous = db
                         db = fresh
-                    } else {
-                        try { db.close() } catch (_: Throwable) {}
-                    }
+                        activeIndexConfig = ActiveIndexConfig(scope, fingerprint)
+                        activeGeneration.incrementAndGet()
+                        activated = true
+                        loadMs = preparedMs
+                        reloadRequired = false
+                        desktopBaselineRequested = false
+                        publish(prepared, "rebuild")
+                        runCatching {
+                            previous.close()
+                            Db.cleanObsolete(appContext, builder.name, cleanLegacy = true)
+                        }.onFailure { Log.w("ViewFile/Db", "old index cleanup failed", it) }
+                    }.get()
+                } finally {
+                    if (!activated) fresh.close()
                 }
-                files = st.files
-                dirs = st.dirs
-                Db.setMeta(db, "scan_cfg", scanFingerprint(rootIndex, systemIndex, deepData))
 
-                val t2 = System.currentTimeMillis()
-                val n = index.load(db).also { session = null } // 新快照发布：旧会话（钉住旧 SoA）立即失效
-                loadMs = System.currentTimeMillis() - t2
-                val r = Result(files, dirs, System.currentTimeMillis() - t0, withRoot)
-                lastScan = r
+                val result = Result(built.files, built.dirs,
+                    System.currentTimeMillis() - t0, areas.isNotEmpty())
+                lastScan = result
                 lastScanAt = System.currentTimeMillis()
                 state = State.READY
                 lastScanFailureRetainedOldIndex = false
-                Log.i("ViewFile/Scan", "rebuild done: $files files, $dirs dirs, " +
-                        "index $n loaded in ${loadMs}ms, root=$withRoot")
-                onDone(r, null)
+                onDone(result, null)
             } catch (t: Throwable) {
-                val abandoned = try { builder.abandon() } catch (cleanup: Throwable) {
-                    Log.e("ViewFile/Build", "abandon failed", cleanup)
-                    null
-                }
-                state = State.IDLE
-                lastScanFailureRetainedOldIndex = !swapAttempted
+                if (!activated) runCatching { builder.abandon() }
+                    .onFailure { Log.w("ViewFile/Build", "candidate cleanup failed", it) }
+                state = if (index.size() > 0) State.READY else State.IDLE
+                lastScanFailureRetainedOldIndex = !activated
                 Log.e("ViewFile/Scan", "scan failed", t)
-                val cleanupText = abandoned?.let {
-                    "（临时库清理: tx=${it.transactionEnded}, deleted=${it.deleted}, errors=${it.errors}）"
-                } ?: "（临时库清理状态未知）"
-                val retainedText = if (lastScanFailureRetainedOldIndex) {
-                    "新索引未发布，当前仍使用旧索引"
-                } else {
-                    "新索引未发布，旧索引保留状态需复核"
-                }
-                onDone(null, (t.message ?: t.toString()) + "；$retainedText $cleanupText")
+                onDone(null, (t.cause ?: t).message ?: t.toString())
             } finally {
-                pendingScanRequests.decrementAndGet()
+                pendingScanRequests.set(0)
+                if (activated) {
+                    synchronized(watcherLock) {
+                        if (desktopWatching) queueWatcherEnsureLocked()
+                        else watcher?.refreshRootProcess()
+                    }
+                    val replay = synchronized(hintLock) {
+                        recentHints.filterValues { it > buildHintStart }.keys.toList()
+                    }
+                    synchronized(watcherLock) {
+                        watcherPrivilegedRoots = if (rootIndex) {
+                            scope.restrictPrivilegedAreas(rootAreas(deepData, activeIndexConfig.tier ?: PrivShell.Tier.NONE))
+                                .map { it.display }
+                        } else emptyList()
+                        sharedDirectoryHints.retainAll { scope.relevantHint(it) }
+                        rebuildReplayHints.addAll(replay.filter(scope::relevantHint))
+                        while (rebuildReplayHints.size > 4096) {
+                            rebuildReplayHints.remove(rebuildReplayHints.first())
+                        }
+                        currentWatcherConfig?.let(::replayBuildHintsLocked)
+                    }
+                    enqueueWatcherSync(null)
+                } else {
+                    scanExec.execute { if (reloadRequired) scheduleSyncReload() }
+                    retryPendingWatcherSync()
+                }
             }
         }
     }
@@ -268,10 +492,40 @@ object Engine {
         }
     }
 
-    // ---------- 懒加载搜索会话（只保留最新一个） ----------
+    // ---------- 同一索引版本内的分页会话 ----------
 
-    @Volatile private var session: Pair<Int, SearchIndex.QueryResult>? = null
+    private val sessionLock = java.lang.Object()
+    private val sessions = LinkedHashMap<Int, SearchIndex.QueryResult>(8, 0.75f, true)
     private val sessionGen = AtomicInteger(0)
+    private data class ExportSession(val id: Int, val result: SearchIndex.QueryResult)
+    private var exportSession: ExportSession? = null
+    private var exportSessionExpiry: ScheduledFuture<*>? = null
+
+    private fun extendExportSessionLocked(id: Int) {
+        exportSessionExpiry?.cancel(false)
+        exportSessionExpiry = syncReloadScheduler.schedule(
+            { closeSearchExport(id) }, 60, TimeUnit.SECONDS
+        )
+    }
+
+    fun closeSearchExport(id: Int) {
+        val released = synchronized(sessionLock) {
+            if (exportSession?.id != id) false else {
+                exportSession = null
+                exportSessionExpiry?.cancel(false)
+                exportSessionExpiry = null
+                true
+            }
+        }
+        if (released) scanExec.execute {
+            if (reloadRequired) scheduleSyncReload()
+        }
+    }
+
+    private fun exportPinsOlderIndex(): Boolean = synchronized(sessionLock) {
+        exportSession?.let { !index.isCurrent(it.result) } == true ||
+            desktopExportRevision?.let { it != indexRevision.get() } == true
+    }
 
     fun searchStartAsync(
         query: String,
@@ -281,51 +535,66 @@ object Engine {
         category: String?,
         hideDot: Boolean,
         caseSensitive: Boolean,
+        forExport: Boolean = false,
         cb: (id: Int, total: Int, ms: Double) -> Unit
     ) {
         searchExec.execute {
             val t0 = System.nanoTime()
-            val r = index.queryResult(query, Int.MAX_VALUE, scopes, category, hideDot, caseSensitive)
-            if (sortKey != "name" || sortDesc) {
-                index.sortResult(r, sortKey, sortDesc)
+            if (forExport && synchronized(sessionLock) { exportSession != null }) {
+                cb(-1, 0, 0.0)
+                return@execute
             }
-            val ms = (System.nanoTime() - t0) / 1_000_000.0
-            val id = sessionGen.incrementAndGet()
-            session = id to r
-            Log.i("ViewFile/Search",
-                "session#$id '$query' cat=$category -> ${r.ids.size}/${r.totalBeforeLimit} in ${"%.2f".format(ms)}ms")
-            cb(id, r.ids.size, ms)
+            repeat(2) {
+                val r = index.queryResult(query, Int.MAX_VALUE, scopes, category, hideDot, caseSensitive)
+                if (sortKey != "name" || sortDesc) index.sortResult(r, sortKey, sortDesc)
+                val id = synchronized(sessionLock) {
+                    if (!forExport && !index.isCurrent(r)) return@synchronized null
+                    val next = sessionGen.incrementAndGet()
+                    if (forExport) {
+                        exportSession = ExportSession(next, r)
+                        extendExportSessionLocked(next)
+                    } else {
+                        sessions[next] = r
+                        if (sessions.size > 6) sessions.remove(sessions.keys.first())
+                    }
+                    next
+                } ?: return@repeat
+                val ms = (System.nanoTime() - t0) / 1_000_000.0
+                Log.i("ViewFile/Search", "session#$id '$query' hit=" + r.ids.size + " in $ms ms")
+                cb(id, r.ids.size, ms)
+                return@execute
+            }
+            cb(-1, 0, (System.nanoTime() - t0) / 1_000_000.0)
         }
     }
 
     fun searchPageAsync(id: Int, offset: Int, count: Int, cb: (List<SearchIndex.Hit>) -> Unit) {
         searchExec.execute {
             val t0 = System.nanoTime()
-            val s = session
-            if (s == null || s.first != id) {
-                Log.i("ViewFile/Search",
-                    "page MISS asked=#$id cur=${s?.first ?: -1} offset=$offset")
-                cb(emptyList())
-            } else {
-                val hits = index.hitsOf(s.second, offset, count)
-                val ms = (System.nanoTime() - t0) / 1_000_000.0
-                Log.i("ViewFile/Search",
-                    "page session#$id offset=$offset n=${hits.size} in ${"%.2f".format(ms)}ms")
-                cb(hits)
+            val result = synchronized(sessionLock) {
+                val exported = exportSession
+                if (exported?.id == id) {
+                    extendExportSessionLocked(id)
+                    exported.result
+                } else sessions[id]
             }
+            val hits = result?.let { index.hitsOf(it, offset, count) }.orEmpty()
+            val ms = (System.nanoTime() - t0) / 1_000_000.0
+            Log.i("ViewFile/Search", "page session#$id offset=$offset n=" + hits.size + " in $ms ms")
+            cb(hits)
         }
     }
 
-    /** 全量路径（供“全选”）；会话不匹配返回 null */
+    /** 全量路径（供“全选”）；失效会话返回 null。 */
     fun searchPathsAsync(id: Int, cb: (List<String>?) -> Unit) {
         searchExec.execute {
-            val s = session
-            if (s == null || s.first != id) cb(null) else cb(index.pathsOf(s.second))
+            val result = synchronized(sessionLock) { sessions[id] }
+            cb(result?.let(index::pathsOf))
         }
     }
 
     fun listDirAsync(path: String, cb: (Map<String, Any?>) -> Unit) {
-        searchExec.execute { cb(Fs.listDir(path)) }
+        browseExec.execute { cb(Fs.listDir(path)) }
     }
 
     /**
@@ -333,15 +602,15 @@ object Engine {
      * 深层是微信等应用的海量小文件（实测一台机 112 万条），全量索引
      * 内存 700MB/库 600MB+，得不偿失；浏览与按应用概览不受影响。
      */
-    private fun rootAreas(deepData: Boolean): List<Area> = when (PrivShell.tier()) {
+    private fun rootAreas(deepData: Boolean, tier: PrivShell.Tier): List<Area> = when (tier) {
         PrivShell.Tier.ROOT -> listOf(
             Area("/data/media/0/Android", "/storage/emulated/0/Android"),
             Area("/data/data", "/data/data", depth = if (deepData) 0 else 2),
             Area("/data/local/tmp", "/data/local/tmp"),
         )
-        // Shizuku 的 shell 身份可读 Android/data 原始路径与 tmp，不能读 /data/data
+        // Shizuku 的 shell 身份使用共享存储视图和 tmp，不能读 /data/data。
         PrivShell.Tier.SHIZUKU -> listOf(
-            Area("/data/media/0/Android", "/storage/emulated/0/Android"),
+            Area("/storage/emulated/0/Android", "/storage/emulated/0/Android"),
             Area("/data/local/tmp", "/data/local/tmp"),
         )
         PrivShell.Tier.NONE -> emptyList()
@@ -363,93 +632,200 @@ object Engine {
         allowDeferredContinuation: Boolean,
         internalContinuation: Boolean,
         dirtyDirectories: Set<String>?,
+        shared: Boolean = true,
+        privileged: Boolean = true,
         cb: ((Map<String, Any?>) -> Unit)?,
     ) {
-        if (state == State.SCANNING) {
-            if (shouldDeliverSyncCallback(internalContinuation)) {
-                cb?.invoke(mapOf("ok" to false, "error" to "扫描进行中"))
-            } else Log.i("ViewFile/Sync", "internal cap continuation skipped: scanning")
+        if (scanRequested) {
+            cb?.invoke(mapOf("ok" to false, "error" to "扫描请求优先"))
             return
         }
-        scanExec.execute {
-            // 排队期间来了扫描请求：直接让位（同步随时可重跑，扫描等不起）
-            if (scanRequested) {
-                if (shouldDeliverSyncCallback(internalContinuation)) {
-                    cb?.invoke(mapOf("ok" to false, "error" to "扫描请求优先"))
-                } else Log.i("ViewFile/Sync", "internal cap continuation yielded to scan request")
-                return@execute
+        val queuedAt = SystemClock.elapsedRealtime()
+        val connection = db
+        val generation = activeGeneration.get()
+        val config = activeIndexConfig
+        if (!config.usableScope) {
+            cb?.invoke(mapOf("ok" to false, "error" to "索引范围无效，请重建索引"))
+            return
+        }
+        val policy = config.scope
+        val dirty = dirtyDirectories?.filterTo(LinkedHashSet(), policy::relevantHint)
+        if (dirty?.isEmpty() == true) {
+            cb?.invoke(mapOf("ok" to true, "scopeComplete" to true))
+            return
+        }
+        val scope = planDirtyScope(dirty)
+        val yieldStamp = if (desktopWatching && shared && !privileged && dirtyDirectories == null) {
+            synchronized(watcherLock) {
+                sharedDirtyGeneration.get() to sharedWatcherRouter.hasPendingExact()
             }
-            var continueCapDeferred = false
-            val out = try {
-                state = State.SYNCING
-                val areas = if (rootIndex) rootAreas(deepData) else emptyList()
-                val skip = fuseSkip(rootIndex, areas)
-                val scanner = SyncScanner(db, index)
-                scanner.scanRequestedBridge = { scanRequested }
-                val r = scanner.sync("/storage/emulated/0", areas, skip, dirtyDirectories)
-                continueCapDeferred = r.scopeFull && r.canAutoContinueRoot
-                state = State.READY
-                // 无变化不重载索引（大库重载是秒级开销）；有变化也走节流：
-                // watcher 高频事件（每几秒 ±2 文件）不该每次都触发 3-4s 的 SoA 重建
-                val changed = r.added + r.removed + r.updated
-                if (changed > 0) {
-                    scheduleSyncReload()
-                }
-                mapOf(
-                    "ok" to true,
-                    "added" to r.added, "removed" to r.removed, "updated" to r.updated,
-                    "directoryChanged" to r.directoryChanged,
-                    "dirAddedRemoved" to r.dirAddedRemoved,
-                    "elapsedMs" to r.elapsedMs,
-                    "fuseElapsedMs" to r.fuseElapsedMs,
-                    "fuseOk" to r.fuseOk,
-                    "rootDeferredDirs" to r.rootDeferredDirs,
-                    "rootAutoContinue" to r.canAutoContinueRoot,
-                    "scope" to if (r.scopeFull) "full" else "dirty",
-                    "dirtyCount" to r.dirtyCount,
-                    "scopeComplete" to isSyncScopeComplete(
-                        r.completed, r.fuseOk, r.rootAreas.map { it.processingOk }),
-                    "rootAreas" to r.rootAreas.map { area -> mapOf(
-                        "area" to area.area,
-                        "added" to area.added,
-                        "removed" to area.removed,
-                        "updated" to area.updated,
-                        "dirAddedRemoved" to area.dirAddedRemoved,
-                        "deferredDirs" to area.deferredDirs,
-                        "processingOk" to area.processingOk,
-                        "massDeleteGuarded" to area.massDeleteGuarded,
-                        "elapsedMs" to area.elapsedMs,
-                        "ok" to area.ok,
-                    ) },
-                    "entries" to index.size(),
-                )
-            } catch (t: Throwable) {
-                state = State.IDLE
-                Log.e("ViewFile/Sync", "sync failed", t)
-                mapOf("ok" to false, "error" to (t.message ?: t.toString()))
-            }
-            if (shouldDeliverSyncCallback(internalContinuation)) {
-                cb?.invoke(out)
-            } else {
-                if (out["ok"] == true) {
-                    Log.i("ViewFile/Sync", "internal cap continuation done: " +
-                            "+${out["added"]} -${out["removed"]} ~${out["updated"]}, " +
-                            "deferred=${out["rootDeferredDirs"]}")
-                    if (out["directoryChanged"] == true) refreshCurrentWatcher()
-                } else {
-                    Log.w("ViewFile/Sync", "internal cap continuation failed: ${out["error"]}")
-                }
-            }
-            // 只为 cap deferred 自动续排一轮；chunk/PID/shell 失败不续排。
-            // 回调期间若新的全量扫描已请求，则立即让位。
-            if (allowDeferredContinuation && continueCapDeferred &&
-                !scanRequested && state == State.READY
-            ) {
-                syncAsyncInternal(rootIndex, deepData,
-                    allowDeferredContinuation = false,
-                    internalContinuation = true, dirtyDirectories = null, cb = null)
+        } else null
+        val yielded = yieldStamp?.let { AtomicBoolean(false) }
+        val yieldToSharedDirty = yieldStamp?.let { (stamp, alreadyPending) ->
+            {
+                val pending = desktopWatching && (alreadyPending || sharedDirtyGeneration.get() != stamp)
+                if (pending) yielded?.set(true)
+                pending
             }
         }
+        syncCount.incrementAndGet()
+
+        fun targetsForRoot(root: String): List<String>? {
+            if (scope.full) return null
+            val targets = scope.targets.filterTo(LinkedHashSet()) {
+                IndexScope.contains(root, it) && policy.allowsDirectory(it)
+            }
+            if (IndexScope.contains(RootScanner.FUSE_SDCARD, root) &&
+                dirty.orEmpty().any { IndexScope.contains(it, root) }) targets.add(root)
+            return targets.toList()
+        }
+
+        fun scanner(lane: String): SyncScanner {
+            Log.i("ViewFile/Sync", "probe lane=$lane wait=" +
+                (SystemClock.elapsedRealtime() - queuedAt) + " ms")
+            return SyncScanner(connection, index, scanExec,
+                capture = { synchronized(hintLock) {
+                    DirectoryProbeStamp(generation, operationSequence.get(), hintSequence)
+                } },
+                stillCurrent = { stamp, path ->
+                    !scanRequested && db === connection && stamp.generation == activeGeneration.get() &&
+                        stamp.operation == operationSequence.get() && hintIsCurrent(stamp.hint, path)
+                },
+                shouldStop = { scanRequested || db !== connection || activeGeneration.get() != generation },
+                onChanged = { directories ->
+                    publishDesktopCommit()
+                    scheduleSyncReload()
+                    if (directories) requestWatcherRefresh()
+                },
+                scope = policy,
+            )
+        }
+
+        val areas = lazy {
+            if (config.rootEnabled ?: rootIndex) {
+                policy.restrictPrivilegedAreas(rootAreas(config.deepData ?: deepData, config.tier ?: PrivShell.tier()))
+            } else emptyList()
+        }
+        val fuse = if (shared) CompletableFuture.supplyAsync({
+            val skip = fuseSkip(areas.value)
+            policy.sharedRoots.mapNotNull { root ->
+                if (yieldToSharedDirty?.invoke() == true) return@mapNotNull null
+                if (root in skip || !policy.allowsDirectory(root)) return@mapNotNull null
+                val targets = targetsForRoot(root)?.filter { path -> skip.none { IndexScope.contains(it, path) } }
+                if (targets?.isEmpty() == true) return@mapNotNull null
+                scanner("shared").shared(root, skip, targets, yieldToSharedDirty)
+            }
+        }, sharedProbeExec) else CompletableFuture.completedFuture(emptyList())
+
+        val roots: CompletableFuture<Map<String, DirectorySyncResult>> =
+            if (privileged && (config.rootEnabled ?: rootIndex)) CompletableFuture.supplyAsync({
+            val results = LinkedHashMap<String, DirectorySyncResult>()
+            val currentTier = PrivShell.tier()
+            // Keep the active index's partition until a rebuild succeeds. ROOT can read
+            // a SHIZUKU candidate's paths, while the reverse would lose private areas.
+            if (currentTier != PrivShell.Tier.NONE &&
+                (config.tier != PrivShell.Tier.ROOT || currentTier == PrivShell.Tier.ROOT)) {
+                for (area in areas.value) {
+                    if (scanRequested || db !== connection) break
+                    val targets = targetsForRoot(area.display)
+                    if (targets?.isEmpty() == true) continue
+                    results[area.display] = scanner(area.display).privileged(area, targets)
+                }
+            }
+            results
+        }, privilegedProbeExec) else CompletableFuture.completedFuture(emptyMap())
+
+        fuse.thenCombine(roots) { sharedResult, rootResults -> sharedResult to rootResults }
+            .whenComplete { value, error ->
+                syncCount.decrementAndGet()
+                if (error != null) {
+                    Log.e("ViewFile/Sync", "sync probe failed", error)
+                    cb?.invoke(mapOf("ok" to false, "error" to (error.cause?.message ?: error.toString())))
+                    return@whenComplete
+                }
+                val (sharedResult, rootResults) = value
+                val all = sharedResult + rootResults.values
+                val added = all.sumOf { it.added }
+                val removed = all.sumOf { it.removed }
+                val updated = all.sumOf { it.updated }
+                val directories = all.sumOf { it.dirs }
+                val sharedYielded = yielded?.get() == true && !scanRequested && db === connection
+                val complete = !sharedYielded && all.all { it.completed } && !scanRequested &&
+                    db === connection && activeGeneration.get() == generation
+                val elapsed = SystemClock.elapsedRealtime() - queuedAt
+                val deferred = rootResults.values.sumOf { it.deferred }
+                Log.i("ViewFile/Sync", "reconcile complete=$complete elapsed=$elapsed ms " +
+                    "+$added -$removed ~$updated dirs=$directories deferred=$deferred sharedYielded=$sharedYielded")
+                cb?.invoke(mapOf(
+                    "ok" to true, "added" to added, "removed" to removed, "updated" to updated,
+                    "directoryChanged" to (directories > 0), "dirAddedRemoved" to directories,
+                    "elapsedMs" to elapsed, "fuseElapsedMs" to sharedResult.sumOf { it.elapsedMs },
+                    "fuseOk" to sharedResult.all { it.completed }, "rootDeferredDirs" to deferred,
+                    "rootAutoContinue" to (deferred > 0 && complete),
+                    "scope" to if (scope.full) "full" else "dirty",
+                    "dirtyCount" to scope.requestedCount, "scopeComplete" to complete,
+                    "yieldedForSharedDirty" to sharedYielded,
+                    "rootAreas" to rootResults.map { (area, result) -> mapOf(
+                        "area" to area, "added" to result.added, "removed" to result.removed,
+                        "updated" to result.updated, "dirAddedRemoved" to result.dirs,
+                        "deferredDirs" to result.deferred, "processingOk" to result.completed,
+                        "elapsedMs" to result.elapsedMs,
+                        "ok" to (result.completed && result.deferred == 0),
+                    ) },
+                    "entries" to index.size(),
+                ))
+                if (allowDeferredContinuation && !internalContinuation && complete && scope.full && deferred > 0) {
+                    syncAsyncInternal(rootIndex, deepData, false, true, null,
+                        shared = false, privileged = privileged, cb = null)
+                }
+            }
+    }
+
+    private fun recordHints(paths: Set<String>?) {
+        if (paths.isNullOrEmpty()) return
+        synchronized(hintLock) {
+            val sequence = ++hintSequence
+            for (path in paths) {
+                recentHints.remove(path)
+                recentHints[path] = sequence
+            }
+            val iterator = recentHints.entries.iterator()
+            while (recentHints.size > 4096 && iterator.hasNext()) {
+                val oldest = iterator.next()
+                hintFloor = oldest.value
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun hintIsCurrent(sequence: Long, path: String): Boolean = synchronized(hintLock) {
+        // Watch coverage supplies a parent for node changes. A fresh exact-directory hint
+        // invalidates that listing; a change to an ancestor can also have moved this subtree.
+        if (sequence < hintFloor) return@synchronized false
+        var current = path
+        while (current != "/") {
+            if ((recentHints[current] ?: 0L) > sequence) return@synchronized false
+            current = dirtyParent(current) ?: break
+        }
+        true
+    }
+
+    fun hintChangedDirectories(paths: Set<String>) {
+        val scope = paths.asSequence().filter { it.startsWith("/") }
+            .map(::normalizeIndexedDirectory).toSet()
+        if (scope.isEmpty()) return
+        val shared = scope.filter {
+            SyncScanner.inRoot(it, RootScanner.FUSE_SDCARD) && activeIndexConfig.scope.relevantHint(it)
+        }
+        synchronized(watcherLock) {
+            for (path in shared) {
+                sharedDirectoryHints.remove(path)
+                sharedDirectoryHints.add(path)
+            }
+            while (sharedDirectoryHints.size > 32) sharedDirectoryHints.remove(sharedDirectoryHints.first())
+            if (shared.isNotEmpty()) watcher?.rememberSharedDirectories(shared.toSet())
+        }
+        enqueueWatcherSync(scope)
     }
 
     private var watcher: TreeWatcher? = null
@@ -457,19 +833,37 @@ object Engine {
     private val watcherControlExec = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "vf-watch-engine").apply { isDaemon = true }
     }
-    private var watcherForegroundState = WatcherForegroundState()
-    private var watcherEnsureQueuedIntent = Long.MIN_VALUE
+    @Volatile private var watcherForegroundState = WatcherForegroundState()
+    private var watcherControlRevision = 0L
+    private var watcherUiConfig: WatcherSyncConfig? = null
+    @Volatile private var desktopWatching = false
+
+    private fun watcherWantedLocked(): Boolean = watcherForegroundState.desiredForeground || desktopWatching
     private data class WatcherSyncConfig(
         val rootIndex: Boolean,
         val deepData: Boolean,
         val onSynced: (Map<String, Any?>) -> Unit,
     )
     private val watcherSyncRouter = WatcherSyncConfigRouter<WatcherSyncConfig>()
+    private val sharedWatcherRouter = WatcherSyncConfigRouter<WatcherSyncConfig>()
+    private var watcherPrivilegedRoots: List<String>? = null
+    private val sharedDirectoryHints = LinkedHashSet<String>()
+    private val rebuildReplayHints = LinkedHashSet<String>()
+    private var currentWatcherConfig: WatcherSyncConfig? = null
+
+    private fun replayBuildHintsLocked(config: WatcherSyncConfig) {
+        val replay = rebuildReplayHints.toList()
+        rebuildReplayHints.clear()
+        for (part in replay.chunked(64)) {
+            syncAsyncInternal(config.rootIndex, config.deepData, false, true, part.toSet(), cb = null)
+        }
+    }
     private val watcherSettleExec = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "vf-watch-settle").apply { isDaemon = true }
     }
     private var watcherSettleFuture: ScheduledFuture<*>? = null
     private var watcherSettleScope: Set<String>? = null
+    private var watcherSettleShared = false
     private var watcherSettlePending = false
     private var watcherSettleGeneration = 0L
     private var watcherSettleCompletedAt = 0L
@@ -496,15 +890,16 @@ object Engine {
         Log.i("ViewFile/Watch", "settle cancelled reason=$reason retained=$retain")
     }
 
-    private fun scheduleWatcherSettleLocked(scope: Set<String>, completedAt: Long): Boolean {
+    private fun scheduleWatcherSettleLocked(scope: Set<String>, completedAt: Long, shared: Boolean): Boolean {
         if (scanRequested) return false
         watcherSettleFuture?.cancel(false)
         watcherSettleScope = scope.toSet()
+        watcherSettleShared = shared
         watcherSettlePending = true
         watcherSettleCompletedAt = completedAt
         watcherSettleDeferredByActivity = 0
         val generation = ++watcherSettleGeneration
-        if (!watcherForegroundState.desiredForeground) {
+        if (!watcherWantedLocked()) {
             watcherSettleFuture = null
             Log.i("ViewFile/Watch", "settle retained while paused scope=${scope.size}")
             return false
@@ -520,7 +915,7 @@ object Engine {
         watcherSettleFuture = watcherSettleExec.schedule({
             val work = synchronized(watcherLock) {
                 if (!watcherSettlePending || watcherSettleGeneration != generation ||
-                    !watcherForegroundState.desiredForeground || scanRequested
+                    !watcherWantedLocked() || scanRequested
                 ) return@synchronized null
                 val firedAt = SystemClock.elapsedRealtime()
                 val latestSignal = watcherLatestActivitySignal.get()
@@ -542,15 +937,17 @@ object Engine {
                 watcherSettleScope = null
                 watcherSettleFuture = null
                 watcherSettleDeferredByActivity = 0
-                watcherSyncRouter.offer(
+                val shared = watcherSettleShared
+                val router = if (shared) sharedWatcherRouter else watcherSyncRouter
+                router.offer(
                     settleScope,
                     cause = WatcherSyncCause.SETTLE,
                     settleDeferredByActivity = deferred,
                     quietAgeMs = quietAge,
                     quietRemainingMs = 0L,
-                )
+                )?.let { it to shared }
             }
-            work?.let(::launchWatcherSync)
+            work?.let { (launch, shared) -> launchWatcherSync(launch, shared) }
         }, delay, TimeUnit.MILLISECONDS)
         Log.i("ViewFile/Watch", "settle scheduled scope=${watcherSettleScope?.size ?: 0} " +
             "delayMs=$delay deferred=$watcherSettleDeferredByActivity")
@@ -601,55 +998,95 @@ object Engine {
             Log.i("ViewFile/Watch", "foreground start intent=$lifecycleIntent " +
                     "accepted=${transition.accepted} ensure=${transition.ensureWatcher}")
             val unhealthy = watcher?.let { !it.isRunning() || it.watchedDirCount == 0 } ?: true
-            if (!transition.accepted || (!transition.ensureWatcher && !unhealthy)) return
-            if (watcherEnsureQueuedIntent == lifecycleIntent) return
-            watcherEnsureQueuedIntent = lifecycleIntent
-            watcherControlExec.execute {
-                try {
-                    ensureWatcherForIntent(rootIndex, deepData, lifecycleIntent, onSynced)
-                } finally {
-                    synchronized(watcherLock) {
-                        if (watcherEnsureQueuedIntent == lifecycleIntent) {
-                            watcherEnsureQueuedIntent = Long.MIN_VALUE
-                        }
-                    }
-                }
-            }
+            if (!transition.accepted) return
+            watcherUiConfig = WatcherSyncConfig(rootIndex, deepData, onSynced)
+            if (transition.ensureWatcher || unhealthy) queueWatcherEnsureLocked()
+            if (desktopWatching) scanExec.execute { if (reloadRequired) scheduleSyncReload() }
         }
     }
 
-    private fun ensureWatcherForIntent(
-        rootIndex: Boolean,
-        deepData: Boolean,
-        lifecycleIntent: Long,
-        onSynced: (Map<String, Any?>) -> Unit,
-    ) {
-        val desiredBeforeProbe = synchronized(watcherLock) {
-            watcherForegroundState.desiredForeground &&
-                watcherForegroundState.latestIntent == lifecycleIntent
+    internal fun setDesktopCompanionActive(active: Boolean) {
+        val hadWatcher = synchronized(watcherLock) {
+            val running = watcher?.let { it.isRunning() && it.watchedDirCount > 0 } == true
+            desktopWatching = active
+            if (active) queueWatcherEnsureLocked()
+            else if (!watcherWantedLocked()) stopWatcherLocked()
+            running
         }
-        if (!desiredBeforeProbe) return
+        val feed = synchronized(sessionLock) {
+            desktopFeed = if (active) DesktopIndexFeed({ ++desktopClock }) else null
+            sessionLock.notifyAll()
+            desktopFeed
+        }
+        scanExec.execute {
+            if (!active) {
+                closeDesktopCapture()
+                desktopCaptureFailed = null
+                if (reloadRequired) scheduleSyncReload()
+                return@execute
+            }
+            if (!desktopWatching) return@execute
+            val capture = ensureDesktopCapture()
+            if (indexRevision.get() > 0 && !reloadRequired) {
+                synchronized(sessionLock) {
+                    if (desktopFeed === feed) {
+                        feed?.publish(desktopEpoch(), index.publishedRows(), publishedScopeUsable,
+                            publishedHasScanConfig, capture)
+                        sessionLock.notifyAll()
+                    }
+                }
+            }
+            if (reloadRequired) scheduleSyncReload()
+        }
+        if (!active) return
+        if (indexRevision.get() == 0L) {
+            loadIndexAsync {
+                refreshCurrentWatcher()
+                if (desktopWatching) enqueueWatcherSync(null)
+            }
+        } else if (!hadWatcher) enqueueWatcherSync(null)
+    }
+
+    private fun queueWatcherEnsureLocked() {
+        val controlRevision = ++watcherControlRevision
+        watcherControlExec.execute { ensureWatcher(controlRevision) }
+    }
+
+    private fun ensureWatcher(controlRevision: Long) {
+        synchronized(watcherLock) {
+            if (controlRevision != watcherControlRevision || !watcherWantedLocked()) return
+        }
         val tier = PrivShell.tier() // may probe su; never runs on the platform/main thread
         synchronized(watcherLock) {
-            if (!watcherForegroundState.desiredForeground ||
-                watcherForegroundState.latestIntent != lifecycleIntent
-            ) return
+            if (controlRevision != watcherControlRevision || !watcherWantedLocked()) return
+            val active = activeIndexConfig
+            val config = if (watcherForegroundState.desiredForeground) {
+                checkNotNull(watcherUiConfig)
+            } else WatcherSyncConfig(active.rootEnabled == true, active.deepData == true) {}
+            val rootEnabled = active.rootEnabled ?: config.rootIndex
             val expectedMode = expectedWatcherMode(
-                rootIndex,
+                rootEnabled,
                 rootTier = tier == PrivShell.Tier.ROOT,
                 shizukuTier = tier == PrivShell.Tier.SHIZUKU,
             )
-            val config = WatcherSyncConfig(rootIndex, deepData, onSynced)
+            currentWatcherConfig = config
+            replayBuildHintsLocked(config)
+            watcherPrivilegedRoots = if (rootEnabled) {
+                active.scope.restrictPrivilegedAreas(rootAreas(active.deepData ?: config.deepData, active.tier ?: tier))
+                    .map { it.display }
+            } else emptyList()
             val pendingWork = watcherSyncRouter.updateConfig(config, desiredForeground = true)
+            val pendingShared = sharedWatcherRouter.updateConfig(config, desiredForeground = true)
             watcher?.let { w ->
                 if (shouldReuseWatcher(
                         w.isRunning(), w.watchedDirCount, w.mode, expectedMode)
                 ) {
                     // A root-requested watcher may currently be MediaStore fallback; every
                     // new foreground intent gets one background root transition retry.
-                    w.refreshRootProcess()
+                    w.refreshRootProcess(fallbackOnly = desktopWatching)
                     resumeWatcherSettleLocked()
-                    pendingWork?.let(::launchWatcherSync)
+                    pendingWork?.let { launchWatcherSync(it, shared = false) }
+                    pendingShared?.let { launchWatcherSync(it, shared = true) }
                     return
                 }
                 w.stop()
@@ -667,97 +1104,95 @@ object Engine {
                 onDirty = { dirtyDirectories -> enqueueWatcherSync(dirtyDirectories) },
                 activitySourceId = activitySource,
                 onDirtyActivity = ::onWatcherDirtyActivity,
+                eligibleDirectory = { activeIndexConfig.scope.relevantHint(it) },
+                configuredSharedRoots = {
+                    activeIndexConfig.scope.sharedRoots.filter { it != RootScanner.FUSE_SDCARD }
+                },
+                eligibleSharedProbe = { activeIndexConfig.scope.pollsShared(it) },
+                lowLatency = { desktopWatching },
             )
+            w.rememberSharedDirectories(sharedDirectoryHints)
             w.start()
             watcher = w
             resumeWatcherSettleLocked()
-            pendingWork?.let(::launchWatcherSync)
+            pendingWork?.let { launchWatcherSync(it, shared = false) }
+            pendingShared?.let { launchWatcherSync(it, shared = true) }
         }
     }
 
     private fun enqueueWatcherSync(dirtyDirectories: Set<String>?) {
+        // During a candidate build preserve even hints outside the old scope for replay.
+        if (scanRequested) recordHints(dirtyDirectories)
         val work = synchronized(watcherLock) {
-            var scope = dirtyDirectories
-            var coalesced = false
-            var deferredByActivity = 0
-            var quietAge = 0L
-            if (watcherSettlePending) {
-                scope = mergeWatcherScopes(watcherSettleScope, dirtyDirectories)
-                deferredByActivity = watcherSettleDeferredByActivity
-                quietAge = (SystemClock.elapsedRealtime() -
-                    maxOf(watcherLastActivityAt, watcherSettleCompletedAt)).coerceAtLeast(0L)
-                cancelWatcherSettleLocked(retain = false, reason = "new-dirty")
-                coalesced = true
-                Log.i("ViewFile/Watch", "settle coalesced reason=dirty " +
-                    "scope=${scope?.size ?: 0}")
+            val relevant = dirtyDirectories?.filterTo(LinkedHashSet(), activeIndexConfig.scope::relevantHint)
+            if (!scanRequested) recordHints(relevant)
+            val roots = watcherPrivilegedRoots
+            val shared = relevant?.filterTo(LinkedHashSet()) { path ->
+                SyncScanner.inRoot(path, RootScanner.FUSE_SDCARD) &&
+                    roots.orEmpty().none { SyncScanner.inRoot(path, it) }
             }
-            watcherSyncRouter.offer(
-                scope,
-                settleCoalesced = coalesced,
-                settleCancelled = coalesced,
-                settleDeferredByActivity = deferredByActivity,
-                quietAgeMs = quietAge,
-                quietRemainingMs = if (coalesced) WATCHER_SETTLE_QUIET_MS else 0L,
-            )
-        } ?: return
-        launchWatcherSync(work)
+            val privileged = relevant?.filterTo(LinkedHashSet()) { path ->
+                roots == null || roots.any {
+                    SyncScanner.inRoot(path, it) ||
+                        (IndexScope.contains(RootScanner.FUSE_SDCARD, path) && IndexScope.contains(path, it))
+                }
+            }
+            if (desktopWatching && !shared.isNullOrEmpty()) sharedDirtyGeneration.incrementAndGet()
+            fun offerLane(scope: Set<String>?, sharedLane: Boolean): RoutedWatcherSync<WatcherSyncConfig>? {
+                if (scope?.isEmpty() == true || (!sharedLane && roots?.isEmpty() == true)) return null
+                val router = if (sharedLane) sharedWatcherRouter else watcherSyncRouter
+                if (!watcherSettlePending || watcherSettleShared != sharedLane) return router.offer(scope)
+                val merged = mergeWatcherScopes(watcherSettleScope, scope)
+                val deferred = watcherSettleDeferredByActivity
+                cancelWatcherSettleLocked(retain = false, reason = "new-dirty")
+                return router.offer(merged, settleCoalesced = true, settleCancelled = true,
+                    settleDeferredByActivity = deferred)
+            }
+            offerLane(shared, true) to offerLane(privileged, false)
+        }
+        work.first?.let { launchWatcherSync(it, shared = true) }
+        work.second?.let { launchWatcherSync(it, shared = false) }
     }
 
-    private fun launchWatcherSync(work: RoutedWatcherSync<WatcherSyncConfig>) {
+    private fun launchWatcherSync(work: RoutedWatcherSync<WatcherSyncConfig>, shared: Boolean) {
         val launch = work.launch
         val config = work.config
-        Log.i("ViewFile/Watch", "watcher sync launch scope=" +
-            (launch.dirtyDirectories?.let { "dirty(${it.size})" } ?: "full") +
-            " cause=${launch.cause.name.lowercase()} recovery=${launch.recoveryAttempt}")
-        syncAsyncInternal(config.rootIndex, config.deepData,
-            allowDeferredContinuation = true,
-            internalContinuation = false,
-            dirtyDirectories = launch.dirtyDirectories) { out ->
-            val successfulAndComplete = out["ok"] == true && out["scopeComplete"] == true
-            var settleScheduled = false
+        val lane = if (shared) "shared" else "root"
+        Log.i("ViewFile/Watch", "watcher sync launch lane=$lane scope=" +
+            (launch.dirtyDirectories?.size?.toString() ?: "full") +
+            " cause=" + launch.cause.name.lowercase())
+        val onComplete: (Map<String, Any?>) -> Unit = { out ->
+            val complete = out["ok"] == true && out["scopeComplete"] == true
             val completion = synchronized(watcherLock) {
-                val completed = watcherSyncRouter.complete(
-                    work,
-                    successfulAndComplete,
-                    allowTrailing = watcherForegroundState.desiredForeground && !scanRequested,
-                )
-                if (successfulAndComplete && completed.trailing == null &&
-                    launch.dirtyDirectories != null &&
-                    launch.cause != WatcherSyncCause.SETTLE &&
-                    launch.cause != WatcherSyncCause.RECOVERY
-                ) {
-                    settleScheduled = scheduleWatcherSettleLocked(
-                        launch.dirtyDirectories, SystemClock.elapsedRealtime())
+                val router = if (shared) sharedWatcherRouter else watcherSyncRouter
+                val completed = router.complete(work, complete,
+                    allowTrailing = watcherWantedLocked() && !scanRequested,
+                    yieldedForExact = shared && out["yieldedForSharedDirty"] == true)
+                if (complete && completed.trailing == null && launch.dirtyDirectories != null &&
+                    launch.cause !in setOf(WatcherSyncCause.SETTLE, WatcherSyncCause.RECOVERY)) {
+                    scheduleWatcherSettleLocked(launch.dirtyDirectories, SystemClock.elapsedRealtime(), shared)
                 }
                 completed
             }
-            // The config generation is selected under watcherLock; external callback and
-            // watcher coordinator work stay outside it to keep lifecycle transitions short.
-            val telemetry = out.toMutableMap().apply {
-                put("cause", launch.cause.name.lowercase())
-                put("settleScheduled", settleScheduled)
-                put("settleCoalesced", launch.settleCoalesced)
-                put("settleCancelled", launch.settleCancelled)
-                put("settleDeferredByActivity", launch.settleDeferredByActivity)
-                put("quietAgeMs", launch.quietAgeMs)
-                put("quietRemainingMs", launch.quietRemainingMs)
-            }
-            if (out["ok"] == true) completion.notifyConfig?.onSynced(telemetry)
-            if (completion.notifyConfig != null && out["directoryChanged"] == true) {
-                refreshCurrentWatcher()
-            }
-            Log.i("ViewFile/Watch", "watcher sync complete ok=$successfulAndComplete " +
-                "cause=${launch.cause.name.lowercase()} trailing=${completion.trailing != null} " +
-                "settleScheduled=$settleScheduled elapsedMs=${out["elapsedMs"]}")
-            completion.trailing?.let(::launchWatcherSync)
+            if (out["ok"] == true) completion.notifyConfig?.onSynced(out + mapOf(
+                "lane" to lane, "cause" to launch.cause.name.lowercase()))
+            Log.i("ViewFile/Watch", "watcher sync complete lane=$lane ok=$complete elapsed=" + out["elapsedMs"])
+            completion.trailing?.let { launchWatcherSync(it, shared) }
         }
+        fun runScope(paths: Set<String>?, cb: ((Map<String, Any?>) -> Unit)? = null) {
+            syncAsyncInternal(config.rootIndex, config.deepData,
+                allowDeferredContinuation = paths == null && !shared, internalContinuation = false,
+                dirtyDirectories = paths, shared = shared, privileged = !shared, cb = cb)
+        }
+        // The probe lane is FIFO. Exact follow-up can publish before directory discovery.
+        for (chunk in launch.exactBeforeFull.chunked(64)) runScope(chunk.toSet())
+        runScope(launch.dirtyDirectories, onComplete)
     }
 
     private fun retryPendingWatcherSync() {
-        val work = synchronized(watcherLock) {
-            watcherSyncRouter.kick()
-        } ?: return
-        launchWatcherSync(work)
+        val work = synchronized(watcherLock) { sharedWatcherRouter.kick() to watcherSyncRouter.kick() }
+        work.first?.let { launchWatcherSync(it, shared = true) }
+        work.second?.let { launchWatcherSync(it, shared = false) }
     }
 
     fun stopWatcher(lifecycleIntent: Long) = synchronized(watcherLock) {
@@ -767,7 +1202,16 @@ object Engine {
         Log.i("ViewFile/Watch", "foreground stop intent=$lifecycleIntent " +
                 "accepted=${transition.accepted} stop=${transition.stopWatcher}")
         if (!transition.accepted || !transition.stopWatcher) return@synchronized
+        watcherUiConfig = null
+        if (desktopWatching) queueWatcherEnsureLocked() else stopWatcherLocked()
+    }
+
+    private fun stopWatcherLocked() {
+        watcherControlRevision++
         watcherSyncRouter.updateConfig(null, desiredForeground = false)
+        sharedWatcherRouter.updateConfig(null, desiredForeground = false)
+        watcherPrivilegedRoots = null
+        currentWatcherConfig = null
         cancelWatcherSettleLocked(retain = true, reason = "pause")
         watcherActiveActivitySource = Long.MIN_VALUE
         watcherLatestActivitySignal.set(null)
@@ -801,29 +1245,46 @@ object Engine {
         }
     }
 
-    // ---------- 同步触发的索引重载节流 ----------
-    // 3 秒静默窗口：窗口内新的同步请求会重置计时，避免连续 SoA 重建
-    // 把 scanExec 队列堵住（用户文件操作因此排队半分钟的实测事故）
+    // The first committed batch sets a deadline. Later batches do not postpone it.
     private val syncReloadScheduler =
         Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "vf-sync-reload") }
-    private var pendingSyncReload: ScheduledFuture<*>? = null
+    private var reloadPending = false
+    private var reloadRequired = false
+    private var desktopBaselineRequested = false
+    private var watcherRefreshTask: ScheduledFuture<*>? = null
 
-    private fun scheduleSyncReload() {
-        synchronized(syncReloadScheduler) {
-            pendingSyncReload?.cancel(false)
-            pendingSyncReload = syncReloadScheduler.schedule({
-                // 排进 scanExec：与写操作/换库串行，避免并发 load
-                scanExec.execute {
-                    try {
-                        val t0 = System.currentTimeMillis()
-                        index.load(db).also { session = null }
-                        loadMs = System.currentTimeMillis() - t0
-                    } catch (t: Throwable) {
-                        Log.w("ViewFile/Ops", "deferred index reload failed", t)
-                    }
+    private fun desktopCanDeferMobileReload(): Boolean =
+        desktopWatching && !watcherForegroundState.desiredForeground && desktopCapture != null &&
+            !desktopBaselineRequested && synchronized(sessionLock) {
+                desktopFeed?.hasCurrentCommitBaseline() == true
+            }
+
+    private fun scheduleSyncReload(forceDesktopBaseline: Boolean = false) {
+        reloadRequired = true
+        if (forceDesktopBaseline) desktopBaselineRequested = true
+        if (reloadPending || exportPinsOlderIndex() || desktopCanDeferMobileReload()) return
+        reloadPending = true
+        syncReloadScheduler.schedule({
+            scanExec.execute {
+                reloadPending = false
+                // One publication can leave the exported snapshot pinned. While
+                // it is pinned, defer building a third SoA in the same heap.
+                if (reloadRequired && !scanRequested && !exportPinsOlderIndex() &&
+                    !desktopCanDeferMobileReload()) {
+                    runCatching { reload("sync") }
+                        .onSuccess {
+                            reloadRequired = false
+                            desktopBaselineRequested = false
+                        }
+                        .onFailure { Log.w("ViewFile/Ops", "deferred index reload failed", it) }
                 }
-            }, 3, TimeUnit.SECONDS)
-        }
+            }
+        }, 600, TimeUnit.MILLISECONDS)
+    }
+
+    private fun requestWatcherRefresh() {
+        if (watcherRefreshTask?.isDone == false) return
+        watcherRefreshTask = syncReloadScheduler.schedule(::refreshCurrentWatcher, 750, TimeUnit.MILLISECONDS)
     }
 
     fun opAsync(
@@ -835,23 +1296,20 @@ object Engine {
                 // 同步可能刚为 scanAsync 让位；若本操作排在扫描请求之前，也必须
                 // 继续让位，不能在换库前插入一次 DB mutation。
                 scanRequested -> mapOf("ok" to false, "error" to "扫描请求优先，请稍后再试")
-                state == State.SCANNING || state == State.SYNCING ->
-                    mapOf("ok" to false, "error" to "索引正在扫描或同步，请稍后再试")
                 else -> try {
-                    body()
+                    operationSequence.incrementAndGet()
+                    try {
+                        body()
+                    } finally {
+                        operationSequence.incrementAndGet()
+                    }
                 } catch (t: Throwable) {
                     mapOf("ok" to false, "error" to (t.message ?: t.toString()))
                 }
             }
-            if (out["ok"] == true) {
-                try {
-                    val t0 = System.currentTimeMillis()
-                    index.load(db).also { session = null } // 新快照发布：旧会话（钉住旧 SoA）立即失效
-                    loadMs = System.currentTimeMillis() - t0
-                } catch (t: Throwable) {
-                    Log.w("ViewFile/Ops", "index reload after op failed", t)
-                }
-            }
+            val desktopChanges = publishDesktopCommit()
+            if (desktopChanges || out["ok"] == true || (out["deleted"] as? Int ?: 0) > 0 ||
+                (out["succeeded"] as? Int ?: 0) > 0) scheduleSyncReload()
             cb(out)
         }
     }

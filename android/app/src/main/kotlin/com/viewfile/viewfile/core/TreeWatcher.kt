@@ -10,10 +10,13 @@ import android.provider.MediaStore
 import android.util.Log
 import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -22,23 +25,28 @@ import java.util.concurrent.atomic.AtomicReference
  * 前台实时监听（“无常驻”设计的一部分：只在 app 可见期间存在）。
  * 事件只作为“触发信号”，静默 2s 后由 Engine 跑增量对账拿到精确结果。
  *
- * - root 模式：su 拉起原生 vfwatch 进程，以 root 对索引全部目录
- *   （含 /data/media/0、/data/data 原始路径）挂 inotify；
- *   app 自身 uid 无法读这些路径，进程内 FileObserver 不可行（已实测）。
- * - 免 root 模式：监听 MediaStore 变化（FUSE 层不允许应用挂 inotify）。
+ * - 特权模式：原生 vfwatch 以 inotify 监听一组优先目录。
+ * - 无完整原生覆盖时：MediaStore 信号与前台有限轮询补扫共享目录。
  */
 class TreeWatcher(
     private val context: Context,
     private val index: SearchIndex,
     val mode: WatcherMode,
-    /** null means protocol/MediaStore uncertainty and requires a full sync. */
+    /** null means the native event stream had a gap and requires a full sync. */
     private val onDirty: (Set<String>?) -> Unit,
     private val activitySourceId: Long,
     private val onDirtyActivity: (WatcherDirtyActivity) -> Unit,
+    private val eligibleDirectory: (String) -> Boolean = { true },
+    private val configuredSharedRoots: () -> List<String> = { emptyList() },
+    private val eligibleSharedProbe: (String) -> Boolean = { true },
+    private val lowLatency: () -> Boolean = { false },
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val lifecycleLock = Any()
     private var mediaObserver: ContentObserver? = null
+    private var fallbackPoll: ScheduledFuture<*>? = null
+    private val recentSharedPaths = LinkedHashSet<String>()
+    private var installedNativePaths: Set<String> = emptySet()
     private var rootProc: Process? = null
     private var rootProcGeneration = 0L
     private var generation = 0L
@@ -56,6 +64,25 @@ class TreeWatcher(
         private const val HELPER_STATE_PREFS = "vfwatch_helper_state"
         private const val PREF_BACKEND = "backend"
         private const val PREF_HELPER_PATH = "helper_path"
+        private const val SHARED_ROOT = "/storage/emulated/0"
+        private const val NATIVE_WATCH_BUDGET = 32_768
+        private const val MAX_RECENT_SHARED_PATHS = 12
+        private const val FALLBACK_INTERVAL_MS = 2_500L
+        private const val FALLBACK_SCAN_WIDTH = 24
+        private const val FALLBACK_ITERATOR_BUDGET = 128
+        private const val PRIVILEGED_SAMPLE_PERIOD = 12
+        private const val PRIVILEGED_SAMPLE_WIDTH = 4
+        private val sharedHotPaths = setOf(
+            SHARED_ROOT, "$SHARED_ROOT/Download", "$SHARED_ROOT/DCIM",
+            "$SHARED_ROOT/Pictures", "$SHARED_ROOT/Documents",
+        )
+        private val fallbackExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
+            Thread(runnable, "vf-watch-fallback").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
+
+        private fun canPollShared(path: String): Boolean =
+            (path == SHARED_ROOT || path.startsWith("$SHARED_ROOT/")) &&
+                !path.startsWith("$SHARED_ROOT/Android/")
 
         /** 进程级单一协调器：所有 TreeWatcher 实例共用，不持有过期 Context。 */
         private val coordinatorLock = Any()
@@ -212,6 +239,28 @@ class TreeWatcher(
 
     fun isRunning() = running
 
+    internal fun rememberSharedDirectories(paths: Set<String>) = synchronized(lifecycleLock) {
+        for (path in paths.filter { canPollShared(it) && eligibleSharedProbe(it) }) {
+            recentSharedPaths.remove(path)
+            recentSharedPaths.add(path)
+        }
+        while (recentSharedPaths.size > MAX_RECENT_SHARED_PATHS) {
+            recentSharedPaths.remove(recentSharedPaths.first())
+        }
+    }
+
+    private fun hotPaths(): Set<String> = synchronized(lifecycleLock) {
+        val paths = sharedHotPaths + recentSharedPaths + configuredSharedRoots()
+        paths.filterTo(LinkedHashSet()) { canPollShared(it) && eligibleSharedProbe(it) }
+    }
+
+    private fun isPrivilegedDirectory(path: String): Boolean {
+        if (!rootMode) return false
+        fun under(root: String) = path == root || path.startsWith("$root/")
+        return under("$SHARED_ROOT/Android") || under("/data/local/tmp") ||
+            (mode == WatcherMode.SU && under("/data/data"))
+    }
+
     /** root 辅助进程监听；全局 watch 上限只读检查，全程在 lifecycle executor。 */
     private fun runRootTransition(requestGeneration: Long, useShizuku: Boolean) {
         // generation 更新与 execute() 投递可能来自不同线程；旧任务必须在清理前就拒绝。
@@ -234,6 +283,9 @@ class TreeWatcher(
                 return
             }
         }
+        val replacingCoverage = synchronized(lifecycleLock) {
+            rootProc != null || mediaObserver != null
+        }
         val cleanup = cleanupPublishedResources(
             requestGeneration,
             stopRequest = false,
@@ -246,20 +298,26 @@ class TreeWatcher(
             return
         }
         if (!isDesired(requestGeneration, requireRoot = true)) return
-        // 目录清单取自内存 dirIds（v3 库内无路径；载入后必然可用）
-        // stdout 只回传序号；必须在启动时固定快照，不能在事件时重读可变索引。
-        val dirs = ArrayList<String>(1024)
-        for (path in index.directoryPaths()) dirs.add(path)
-        if (dirs.size > WatcherProtocol.MAX_WATCH) {
-            Log.w(TAG, "watch request exceeds native cap: requested=${dirs.size} " +
-                    "cap=${WatcherProtocol.MAX_WATCH}; fallback to media observer")
+        // Ordinals refer to this one immutable request list for the helper's lifetime.
+        val configuredParents = configuredSharedRoots().flatMapTo(LinkedHashSet()) { root ->
+            generateSequence(dirtyParent(root), ::dirtyParent)
+                .takeWhile { IndexScope.contains(SHARED_ROOT, it) }.toList()
+        }
+        val indexed = index.directoryPaths()
+        val candidates = if (configuredParents.isEmpty()) indexed else {
+            (indexed + configuredParents).filter(eligibleDirectory).distinct()
+        }
+        val cap = readWatchCapacity(useShizuku)
+        val dirs = WatcherProtocol.prioritizeDirectories(
+            candidates, hotPaths() + configuredParents, minOf(cap, NATIVE_WATCH_BUDGET), ::canPollShared,
+        )
+        if (dirs.isEmpty()) {
+            Log.w(TAG, "native watch scope unavailable: candidates=${candidates.size} capacity=$cap")
             installMediaObserverIfCurrent(requestGeneration)
             return
         }
-        if (!hasWatchCapacity(dirs.size, useShizuku)) {
-            installMediaObserverIfCurrent(requestGeneration)
-            return
-        }
+        val indexableDirectoryCount = candidates.count(WatcherEventFilter::shouldTriggerSync)
+        val partialCoverage = dirs.size < indexableDirectoryCount
         if (!isDesired(requestGeneration, requireRoot = true)) return
         var startupDecision: CountDownLatch? = null
         var startupProcess: Process? = null
@@ -289,7 +347,10 @@ class TreeWatcher(
             Thread({
                 try {
                     val w = BufferedWriter(OutputStreamWriter(p.outputStream))
-                    for (d in dirs) w.write(RootScanner.toRaw(d) + "\n")
+                    for (path in dirs) {
+                        val watchedPath = if (useShizuku) path else RootScanner.toRaw(path)
+                        w.write(watchedPath + "\n")
+                    }
                     w.write(".\n")
                     w.flush()
                     w.close()
@@ -388,6 +449,7 @@ class TreeWatcher(
                     rootProc = p
                     rootProcGeneration = requestGeneration
                     watchedDirCount = handshake.installed
+                    installedNativePaths = dirs.toHashSet()
                     accepted.set(true)
                     true
                 } else false
@@ -401,7 +463,10 @@ class TreeWatcher(
             }
             startupProcess = null // 所有权已转交给 rootProc
             Log.i(TAG, "root watcher ready via ${if (useShizuku) "shizuku" else "su"} " +
-                    "($bin, requested=${handshake.requested}, installed=${handshake.installed})")
+                    "($bin, requested=${handshake.requested}, installed=${handshake.installed}, " +
+                    "indexed=$indexableDirectoryCount)")
+            if (partialCoverage) installMediaObserverIfCurrent(requestGeneration)
+            if (replacingCoverage) markDirty(null)
         } catch (t: Throwable) {
             Log.w(TAG, "start root watcher failed: ${t.message}, fallback")
             startupDecision?.countDown()
@@ -436,52 +501,13 @@ class TreeWatcher(
         }
     }
 
-    /** 读取失败也保守回退，避免在容量未知时启动只能覆盖部分目录的 watcher。 */
-    private fun hasWatchCapacity(needed: Int, useShizuku: Boolean): Boolean {
-        val result = try {
-            val command = "cat /proc/sys/fs/inotify/max_user_watches"
-            if (useShizuku) ShizukuShell.run(command) else SuShell.run(command)
-        } catch (t: Throwable) {
-            Log.w(TAG, "read watch limit failed: ${t.message}; fallback to media observer")
-            return false
-        }
-        val current = result.out.trim().toIntOrNull()
-        if (!result.ok || current == null) {
-            Log.w(TAG, "read watch limit failed (rc=${result.code}); fallback to media observer")
-            return false
-        }
-        if (current >= needed) return true
-        // 仅 root 提限额（Shizuku 的 shell 身份写不了 sysctl）；
-        // 记住原值，停止时恢复——不留长期系统痕迹
-        if (useShizuku) {
-            Log.w(TAG, "watch limit insufficient: current=$current needed=$needed; " +
-                    "shizuku cannot raise, fallback to media observer")
-            return false
-        }
-        val raised = needed.coerceAtLeast(current * 2)
-        val write = SuShell.run("echo $raised > /proc/sys/fs/inotify/max_user_watches")
-        if (!write.ok) {
-            Log.w(TAG, "watch limit insufficient: current=$current needed=$needed; " +
-                    "raise failed (rc=${write.code}), fallback to media observer")
-            return false
-        }
-        raisedWatchLimitFrom = current
-        Log.i(TAG, "watch limit raised: $current -> $raised (will restore on stop)")
-        return true
-    }
-
-    @Volatile private var raisedWatchLimitFrom: Int = -1
-
-    /** 停止/回退时恢复 inotify 限额（不留系统痕迹） */
-    private fun restoreWatchLimitIfRaised() {
-        val from = raisedWatchLimitFrom
-        if (from <= 0) return
-        raisedWatchLimitFrom = -1
-        try {
-            SuShell.run("echo $from > /proc/sys/fs/inotify/max_user_watches")
-            Log.i(TAG, "watch limit restored to $from")
-        } catch (_: Throwable) {
-        }
+    /** Read the available limit, leaving the global sysctl unchanged. */
+    private fun readWatchCapacity(useShizuku: Boolean): Int {
+        val command = "cat /proc/sys/fs/inotify/max_user_watches"
+        val result = if (useShizuku) ShizukuShell.run(command, 3_000)
+        else SuShell.run(command, 3_000)
+        return if (result.ok) result.out.trim().toIntOrNull()?.coerceIn(0, WatcherProtocol.MAX_WATCH)
+            ?: 0 else 0
     }
 
     private fun runMediaTransition(requestGeneration: Long) {
@@ -494,31 +520,109 @@ class TreeWatcher(
         if (!isDesired(requestGeneration, requireRoot = false)) return
         val obs = object : ContentObserver(handler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
-                markDirty(null)
+                if (!isFallbackCurrent(requestGeneration, this)) return
+                hotPaths().asSequence().filter { it != SHARED_ROOT }.forEach(::markDirty)
             }
         }
-        context.contentResolver.registerContentObserver(
-            MediaStore.Files.getContentUri("external"), true, obs)
+        val registered = runCatching {
+            context.contentResolver.registerContentObserver(
+                MediaStore.Files.getContentUri("external"), true, obs)
+        }.onFailure { Log.w(TAG, "MediaStore registration failed", it) }.isSuccess
         val committed = synchronized(lifecycleLock) {
             if (isDesiredLocked(requestGeneration, requireRoot = false) && mediaObserver == null) {
                 mediaObserver = obs
-                watchedDirCount = Int.MAX_VALUE
+                if (rootProc == null) watchedDirCount = Int.MAX_VALUE
+                fallbackPoll = startFallbackPoll(requestGeneration, obs, installedNativePaths)
                 true
             } else false
         }
-        if (!committed) {
+        if (!committed && registered) {
             runCatching { context.contentResolver.unregisterContentObserver(obs) }
-            return
         }
-        // MediaStore observer 不依赖索引中的目录清单，不需要在索引载入后替换。
-        Log.i(TAG, "media store observer started")
+        if (committed) {
+            Log.i(TAG, "foreground fallback active: media=$registered native=" +
+                    "${synchronized(lifecycleLock) { rootProc != null }} sharedHot=${hotPaths().size}")
+        }
+    }
+
+    private fun isFallbackCurrent(requestGeneration: Long, observer: ContentObserver): Boolean =
+        synchronized(lifecycleLock) {
+            isDesiredLocked(requestGeneration, requireRoot = false) && mediaObserver === observer
+        }
+
+    private fun startFallbackPoll(
+        requestGeneration: Long,
+        observer: ContentObserver,
+        covered: Set<String>,
+    ): ScheduledFuture<*> {
+        var paths: Iterator<String> = emptyList<String>().iterator()
+        var privilegedPaths: Iterator<String> = emptyList<String>().iterator()
+        var tick = 0
+        return fallbackExecutor.scheduleWithFixedDelay({
+            try {
+                if (!isFallbackCurrent(requestGeneration, observer)) return@scheduleWithFixedDelay
+                val hot = hotPaths()
+                val dirty = LinkedHashSet<String>()
+                val roots = configuredSharedRoots()
+                fun probe(path: String, force: Boolean = false) {
+                    val recorded = index.dirMtime(path)
+                    if (recorded == null) {
+                        if (path in roots && File(path).isDirectory) dirty.add(path)
+                        return
+                    }
+                    val current = File(path).lastModified()
+                    if (current > 0 && (force || current != recorded)) dirty.add(path)
+                    if (current == 0L && path != SHARED_ROOT) dirtyParent(path)?.let(dirty::add)
+                }
+                val forceHot = tick % 4 == 0
+                for (path in hot) {
+                    // A forced root hint would invalidate in-flight listings across shared storage.
+                    probe(path, force = forceHot && path != SHARED_ROOT)
+                }
+                if (!paths.hasNext()) paths = index.directoryPathIterator()
+                var probed = 0
+                for (i in 0 until FALLBACK_ITERATOR_BUDGET) {
+                    if (!paths.hasNext() || probed >= FALLBACK_SCAN_WIDTH) break
+                    val path = paths.next()
+                    if (canPollShared(path) && path !in hot && eligibleSharedProbe(path)) {
+                        probe(path)
+                        probed++
+                    }
+                }
+                if (++tick % PRIVILEGED_SAMPLE_PERIOD == 0 && rootMode) {
+                    roots.filterTo(dirty) { isPrivilegedDirectory(it) && it !in covered && eligibleDirectory(it) }
+                    if (!privilegedPaths.hasNext()) privilegedPaths = index.directoryPathIterator()
+                    var sampled = 0
+                    for (i in 0 until FALLBACK_ITERATOR_BUDGET) {
+                        if (!privilegedPaths.hasNext() || sampled >= PRIVILEGED_SAMPLE_WIDTH) break
+                        val path = privilegedPaths.next()
+                        if (isPrivilegedDirectory(path) && path !in covered && eligibleDirectory(path) &&
+                            WatcherEventFilter.shouldTriggerSync(path)) {
+                            dirty.add(path)
+                            sampled++
+                        }
+                    }
+                    if (sampled > 0) Log.i(TAG, "privileged fallback sample dirs=$sampled")
+                }
+                if (dirty.isNotEmpty()) {
+                    handler.post {
+                        if (isFallbackCurrent(requestGeneration, observer)) {
+                            if (!forceHot) Log.i(TAG, "shared fallback changed dirs=${dirty.size}")
+                            onDirty(dirty)
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                Log.w(TAG, "shared storage fallback probe failed", error)
+            }
+        }, 300, FALLBACK_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
     /** 同步完成后调用：特权模式重启辅助进程以覆盖新增目录 */
-    fun refreshRootProcess() {
+    fun refreshRootProcess(fallbackOnly: Boolean = false) {
         enqueueRefresh(this, prepare = { ticket ->
             synchronized(lifecycleLock) {
-                if (!running || !rootMode) false else {
+                if (!running || !rootMode || (fallbackOnly && rootProc?.isAlive == true)) false else {
                     generation = ticket
                     true
                 }
@@ -537,7 +641,10 @@ class TreeWatcher(
             val obs = mediaObserver
             rootProc = null
             rootProcGeneration = 0L
+            installedNativePaths = emptySet()
             mediaObserver = null
+            fallbackPoll?.cancel(false)
+            fallbackPoll = null
             watchedDirCount = 0
             p to obs
         }
@@ -545,8 +652,6 @@ class TreeWatcher(
             runCatching { context.contentResolver.unregisterContentObserver(it) }
         }
         detached.first?.let { runCatching { it.destroy() } }
-        // vfwatch 已死则不再需要提升的限额，恢复原值
-        restoreWatchLimitIfRaised()
         // 新 owner 在启动前也执行一次，收敛旧 stop 只 destroy(su) 留下的孤儿 helper。
         val target = claimGlobalCleanup(this, requestGeneration, stopRequest)
             ?: return WatcherCleanupResult(required = false, succeeded = true)
@@ -822,7 +927,7 @@ class TreeWatcher(
                 }
             }
             dirtyRunnable = nr
-            handler.postDelayed(nr, WATCHER_DISPATCH_QUIET_MS)
+            handler.postDelayed(nr, if (lowLatency()) 250L else WATCHER_DISPATCH_QUIET_MS)
         } else if (System.currentTimeMillis() - firstDirtyAt >= MAX_DELAY_MS) {
             handler.removeCallbacks(existing)
             dirtyRunnable = null

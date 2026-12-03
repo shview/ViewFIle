@@ -35,72 +35,56 @@ class SearchIndex {
         var sortIdx: IntArray? = null
     }
 
-    /** 一个完整且内部一致的索引代际；load 构建完全部字段后只发布一次。 */
+    internal data class Directory(val id: Long, val reconciledMtime: Long)
+
+    /** 搜索路径和目录区间随 SoA 发布，写入侧目录状态可在两次发布之间更新。 */
     internal class Snapshot(
         val soa: SoA?,
-        val dirIds: ConcurrentHashMap<String, Long>,
-        val dirMtimes: ConcurrentHashMap<String, Long>,
-        val dirDenseIdx: ConcurrentHashMap<Long, Int>,
+        val dirs: ConcurrentHashMap<String, Directory>,
+        val dirDenseIdx: Map<String, Int>,
         val denseStats: Map<Int, DirStat>
     )
 
-    private val mutationLock = Any()
     @Volatile private var snapshot = emptySnapshot()
 
+    internal fun publishedRows(): SoA? = snapshot.soa
+
     fun size() = snapshot.soa?.n ?: 0
-    fun dirId(path: String): Long? = snapshot.dirIds[path]
-    fun dirMtime(path: String): Long? = snapshot.dirMtimes[path]
-    fun directoryPaths(): List<String> = snapshot.dirIds.keys.toList()
-    fun containsDir(path: String): Boolean = snapshot.dirIds.containsKey(path)
+    fun dirId(path: String): Long? = snapshot.dirs[path]?.id
+    fun dirMtime(path: String): Long? = snapshot.dirs[path]?.reconciledMtime
+    fun directoryPaths(): List<String> = snapshot.dirs.keys.toList()
+    internal fun directoryPathIterator(): Iterator<String> = snapshot.dirs.keys.iterator()
+    fun containsDir(path: String): Boolean = snapshot.dirs.containsKey(path)
 
     fun statsFor(path: String): DirStat? {
         val snap = snapshot
-        val id = snap.dirIds[path] ?: return null
-        val idx = snap.dirDenseIdx[id] ?: return null
+        val idx = snap.dirDenseIdx[path] ?: return null
         return snap.denseStats[idx]
     }
 
     fun pruneDirMaps(prefix: String) {
-        synchronized(mutationLock) {
-            val snap = snapshot
-            val p = if (prefix.endsWith("/")) prefix else "$prefix/"
-            snap.dirIds.keys.removeIf { it == prefix || it.startsWith(p) }
-            snap.dirMtimes.keys.removeIf { it == prefix || it.startsWith(p) }
-        }
+        val descendants = if (prefix.endsWith("/")) prefix else "$prefix/"
+        snapshot.dirs.keys.removeIf { it == prefix || it.startsWith(descendants) }
     }
 
-    /**
-     * 批量前缀剔除：对两张目录表各做一次遍历。
-     * 逐个调用 pruneDirMaps 是 O(表大小)×路径数——目录树被整棵删除时
-     * toDelete 含全部后代（批量删除守卫放行上界 2000），实测 190k 键 × 千级
-     * 路径 ≈ 30s 纯 CPU，scanExec 被独占导致重进后 ensureIndexLoaded 永远排不上队。
-     */
     fun pruneDirMapsAll(prefixes: List<String>) {
         if (prefixes.isEmpty()) return
-        synchronized(mutationLock) {
-            val snap = snapshot
-            val exact = prefixes.toTypedArray()
-            val slash = prefixes.map { if (it.endsWith("/")) it else "$it/" }.toTypedArray()
-            snap.dirIds.keys.removeIf { path -> matchesAny(path, exact, slash) }
-            snap.dirMtimes.keys.removeIf { path -> matchesAny(path, exact, slash) }
+        if (prefixes.size == 1) {
+            pruneDirMaps(prefixes.single())
+            return
         }
-    }
-
-    private fun matchesAny(path: String, exact: Array<String>, slash: Array<String>): Boolean {
-        for (i in exact.indices) {
-            if (path == exact[i] || path.startsWith(slash[i])) return true
+        val removed = prefixes.toHashSet()
+        snapshot.dirs.keys.removeIf { path ->
+            var ancestor = path
+            while (ancestor !in removed && ancestor != "/") {
+                ancestor = ancestor.substringBeforeLast('/').ifEmpty { "/" }
+            }
+            ancestor in removed
         }
-        return false
     }
 
     fun markDir(path: String, id: Long, mtime: Long) {
-        synchronized(mutationLock) {
-            val snap = snapshot
-            snap.dirIds[path] = id
-            snap.dirMtimes[path] = mtime
-            // dense 下标未知（同步新建目录）：置 -1，下次载入补齐
-            snap.dirDenseIdx.putIfAbsent(id, -1)
-        }
+        snapshot.dirs[path] = Directory(id, mtime)
     }
 
     // ---------- 结果访问器 ----------
@@ -126,8 +110,7 @@ class SearchIndex {
     private fun pathOfIdx(s: SoA, idx: Int): String {
         val parts = ArrayList<String>(16)
         var i = idx
-        var guard = 0
-        while (i >= 0 && guard++ < 256) {
+        while (i >= 0) {
             val r = s.nameRef[i]
             val a = s.nameOff[r]
             parts.add(String(s.namePool, a, s.nameOff[r + 1] - a, Charsets.UTF_8))
@@ -139,34 +122,33 @@ class SearchIndex {
 
     // ---------- 载入 ----------
 
-    fun load(db: SQLiteDatabase): Int = synchronized(mutationLock) {
-        loadLocked(db)
+    internal fun publish(prepared: Snapshot): Int {
+        snapshot = prepared
+        return prepared.soa?.n ?: 0
     }
 
-    /** mutationLock 覆盖整个构建：并发 mark/prune 等新代发布后再执行，不会丢更新。 */
-    private fun loadLocked(db: SQLiteDatabase): Int {
-        val t0 = System.currentTimeMillis()
+    internal fun isCurrent(result: QueryResult): Boolean = result.snap === snapshot
 
+    /** 调用方串行化写入，让构建期间的各段读取看到同一个数据库状态。 */
+    internal fun prepare(db: SQLiteDatabase): Snapshot {
+        val t0 = System.currentTimeMillis()
         val total = db.rawQuery("SELECT COUNT(*) FROM entry", null).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
-        val maxId = db.rawQuery("SELECT COALESCE(MAX(id),0) FROM entry", null).use { c ->
-            if (c.moveToFirst()) c.getLong(0) else 0L
-        }
-        if (total == 0 || maxId == 0L) {
-            snapshot = emptySnapshot()
-            return 0
-        }
+        if (total == 0) return emptySnapshot()
+
         val s = SoA(total)
-        val idxOfId = IntArray(maxId.toInt() + 1) { -1 }
+        val laterParents = HashMap<Int, Long>()
+        val reconciled = HashMap<Int, Long>()
 
         var dense = 0
         var lastId = 0L
-        val nb = ByteArray(512)
         while (true) {
             var got = 0
             db.rawQuery(
-                "SELECT id,parent_id,name,type,size,mtime FROM entry WHERE id>? ORDER BY id LIMIT 16000",
+                "SELECT e.id,e.parent_id,e.name,e.type,e.size,e.mtime,d.listed_mtime " +
+                        "FROM entry e LEFT JOIN dir_sync d ON d.id=e.id " +
+                        "WHERE e.id>? ORDER BY e.id LIMIT 16000",
                 arrayOf(lastId.toString())
             ).use { c ->
                 while (c.moveToNext()) {
@@ -181,12 +163,22 @@ class SearchIndex {
                     System.arraycopy(need, 0, s.namePool, s.poolPos, need.size)
                     s.nameOff[dense] = s.poolPos
                     s.poolPos += need.size
-                    s.parentId[dense] = c.getLong(1).toInt()   // 第三步解析为密集下标
+                    val parent = c.getLong(1)
+                    s.parentId[dense] = when {
+                        parent == 0L -> -1
+                        parent < lastId -> findDenseEntry(s.entryId, dense, parent).also {
+                            check(it >= 0) { "Index entry has no parent $parent" }
+                        }
+                        else -> {
+                            laterParents[dense] = parent
+                            -1
+                        }
+                    }
                     s.isDir[dense] = if (c.getInt(3) == 1) 1 else 0
                     s.size[dense] = c.getLong(4)
                     s.mtime[dense] = c.getLong(5)
                     s.entryId[dense] = lastId
-                    idxOfId[lastId.toInt()] = dense
+                    if (!c.isNull(6)) reconciled[dense] = c.getLong(6)
                     dense++
                     got++
                 }
@@ -194,31 +186,11 @@ class SearchIndex {
             if (got == 0) break
         }
         s.nameOff[dense] = s.poolPos
-        for (i in 0 until dense) {
-            val pid = s.parentId[i].toLong()
-            s.parentId[i] = if (pid == 0L) -1 else idxOfId[pid.toInt()]
+        for ((entry, parent) in laterParents) {
+            s.parentId[entry] = findDenseEntry(s.entryId, dense, parent)
+            check(s.parentId[entry] >= 0) { "Index entry has no parent $parent" }
         }
-
-        // DFS 欧拉区间（递归深度=树深，几十级，安全）
-        val childCount = IntArray(dense)
-        for (i in 0 until dense) {
-            val p = s.parentId[i]
-            if (p >= 0) childCount[p]++
-        }
-        val childFill = IntArray(dense)
-        val children = ArrayList<IntArray>(dense)
-        for (i in 0 until dense) children.add(IntArray(childCount[i]))
-        for (i in 0 until dense) {
-            val p = s.parentId[i]
-            if (p >= 0) children[p][childFill[p]++] = i
-        }
-        var timer = 0
-        fun dfs(u: Int) {
-            s.tin[u] = timer++
-            for (k in children[u].indices) dfs(children[u][k])
-            s.tout[u] = timer
-        }
-        for (i in 0 until dense) if (s.parentId[i] == -1) dfs(i)
+        assignDirectoryIntervals(s.parentId, s.tin, s.tout)
         // 排序 + 池去重必须先于目录映射：pathOfIdx 依赖去重后的 nameRef/nameOff
         // （曾因顺序颠倒，目录映射读到 IntArray(0) 的 nameRef → length=0; index=0）
         // 免装箱 IntArray 三路快排（按名、折叠大小写）；装箱排序在 5M 时瞬时 +80MB
@@ -255,15 +227,13 @@ class SearchIndex {
         s.sortIdx = order
 
         // 目录映射 + 统计全部构建在局部变量中，完成前不触碰当前服务代际。
-        val newDirIds = HashMap<String, Long>()
-        val newDirMtimes = HashMap<String, Long>()
-        val newDirDenseIdx = HashMap<Long, Int>()
+        val directories = ConcurrentHashMap<String, Directory>()
+        val newDirDenseIdx = HashMap<String, Int>()
         for (i in 0 until dense) {
             if (s.isDir[i].toInt() != 1) continue
             val path = pathOfIdx(s, i)
-            newDirIds[path] = s.entryId[i]
-            newDirMtimes[path] = s.mtime[i]
-            newDirDenseIdx[s.entryId[i]] = i
+            directories[path] = Directory(s.entryId[i], reconciled[i] ?: s.mtime[i])
+            newDirDenseIdx[path] = i
         }
         val aggregate = aggregateDirectoryStats(s.parentId, s.isDir, s.size, s.tin)
         val newDenseStats = HashMap<Int, DirStat>(aggregate.size)
@@ -272,18 +242,10 @@ class SearchIndex {
         }
 
         // 所有数组、排序、名字池、目录映射与统计均已就绪；一次 volatile 发布。
-        snapshot = Snapshot(
-            s,
-            ConcurrentHashMap(newDirIds),
-            ConcurrentHashMap(newDirMtimes),
-            ConcurrentHashMap(newDirDenseIdx),
-            newDenseStats.toMap()
-        )
-
         Log.i("ViewFile/Scan",
             "SoA built: $dense entries, ${uc} uniq names, pool ${(uniqBytes shr 10)}KB, " +
                     "${System.currentTimeMillis() - t0}ms")
-        return dense
+        return Snapshot(s, directories, newDirDenseIdx, newDenseStats)
     }
 
     // ---------- 查询 ----------
@@ -374,12 +336,13 @@ class SearchIndex {
         val n = s.n
         if (n == 0) return QueryResult(snap, IntArray(0), 0)
 
-        val intervals = scopes?.mapNotNull { path ->
-            val id = snap.dirIds[path] ?: return@mapNotNull null
-            val idx = snap.dirDenseIdx[id] ?: return@mapNotNull null
-            if (idx < 0) null else intArrayOf(s.tin[idx], s.tout[idx])
+        val normalizedScopes = scopes?.filter { it.startsWith('/') }?.map(::normalizeIndexedDirectory)
+        val intervals = normalizedScopes?.takeUnless { "/" in it }?.mapNotNull { path ->
+            val idx = snap.dirDenseIdx[path] ?: return@mapNotNull null
+            intArrayOf(s.tin[idx], s.tout[idx])
         }
-        val hasScope = !intervals.isNullOrEmpty()
+        if (intervals != null && intervals.isEmpty()) return QueryResult(snap, IntArray(0), 0)
+        val hasScope = intervals != null
 
         val f = SearchQueryParser.parse(raw)
         // 大小写敏感时保留原始大小写（折叠在比较期做，不在分词期破坏）
@@ -466,13 +429,7 @@ class SearchIndex {
         return QueryResult(snap, ids.copyOf(hits), total)
     }
 
-    private fun emptySnapshot() = Snapshot(
-        null,
-        ConcurrentHashMap(),
-        ConcurrentHashMap(),
-        ConcurrentHashMap(),
-        emptyMap()
-    )
+    private fun emptySnapshot() = Snapshot(null, ConcurrentHashMap(), emptyMap(), emptyMap())
 
     /** 精确逐字节比较（去重用——大小写敏感，Tencent ≠ tencent） */
     private fun cmpNameExact(s: SoA, x: Int, y: Int): Boolean {

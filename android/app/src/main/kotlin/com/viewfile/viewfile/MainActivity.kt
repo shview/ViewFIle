@@ -4,26 +4,55 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import com.viewfile.viewfile.core.BatchRename
+import com.viewfile.viewfile.core.DesktopCompanion
 import com.viewfile.viewfile.core.Engine
 import com.viewfile.viewfile.core.FileOps
 import com.viewfile.viewfile.core.Fs
+import com.viewfile.viewfile.core.IndexScope
 import com.viewfile.viewfile.core.SearchIndex
 import com.viewfile.viewfile.core.ShizukuShell
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     private val main = Handler(Looper.getMainLooper())
     private var scanSink: EventChannel.EventSink? = null
+    private val onIndexPublished: (Map<String, Any?>) -> Unit = { event ->
+        main.post { scanSink?.success(event) }
+    }
     private var scanStartMs = 0L
     private val appIconCache = HashMap<String, ByteArray>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val desktopToken = takeDesktopToken(intent)
+        super.onCreate(savedInstanceState)
+        if (desktopToken != null) DesktopCompanion.arm(desktopToken)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        val desktopToken = takeDesktopToken(intent)
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (desktopToken != null) DesktopCompanion.arm(desktopToken)
+    }
+
+    private fun takeDesktopToken(intent: Intent?): String? {
+        if (intent == null) return null
+        val token = runCatching { intent.getStringExtra(DesktopCompanion.TOKEN_EXTRA) }.getOrNull()
+        intent.removeExtra(DesktopCompanion.TOKEN_EXTRA)
+        return token
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -52,15 +81,20 @@ class MainActivity : FlutterActivity() {
                     "ensureIndexLoaded" -> Engine.loadIndexAsync { n ->
                         main.post { result.success(n) }
                     }
+                    "validateIndexScope" -> {
+                        if (readIndexScope(call, result) != null) result.success(null)
+                    }
                     "needsRescan" -> {
+                        val scope = readIndexScope(call, result) ?: return@setMethodCallHandler
                         val rootIndex = call.argument<Boolean>("rootIndex") ?: true
                         val systemIndex = call.argument<Boolean>("systemIndex") ?: false
                         val deepData = call.argument<Boolean>("deepData") ?: false
-                        Engine.needsRescanAsync(rootIndex, systemIndex, deepData) { need ->
+                        Engine.needsRescanAsync(rootIndex, systemIndex, deepData, scope = scope) { need ->
                             main.post { result.success(need) }
                         }
                     }
                     "startScan" -> {
+                        val scope = readIndexScope(call, result) ?: return@setMethodCallHandler
                         val rootIndex = call.argument<Boolean>("rootIndex") ?: true
                         val systemIndex = call.argument<Boolean>("systemIndex") ?: false
                         val deepData = call.argument<Boolean>("deepData") ?: false
@@ -68,6 +102,7 @@ class MainActivity : FlutterActivity() {
                         scanStartMs = System.currentTimeMillis()
                         Engine.scanAsync(
                             rootIndex, systemIndex, deepData, compactDb,
+                            scope = scope,
                             onProgress = { files, dirs, current ->
                                 main.post {
                                     scanSink?.success(mapOf(
@@ -172,7 +207,8 @@ class MainActivity : FlutterActivity() {
                         val category = call.argument<String>("category")
                         val hideDot = call.argument<Boolean>("hideDot") ?: false
                         val caseSensitive = call.argument<Boolean>("caseSensitive") ?: false
-                        Engine.searchStartAsync(q, scopes, sortKey, sortDesc, category, hideDot, caseSensitive) { id, total, ms ->
+                        val forExport = call.argument<Boolean>("forExport") ?: false
+                        Engine.searchStartAsync(q, scopes, sortKey, sortDesc, category, hideDot, caseSensitive, forExport) { id, total, ms ->
                             main.post {
                                 result.success(mapOf("id" to id, "total" to total, "elapsedMs" to ms))
                             }
@@ -185,6 +221,10 @@ class MainActivity : FlutterActivity() {
                         Engine.searchPageAsync(id, offset, count) { list ->
                             main.post { result.success(list.map { it.toMap() }) }
                         }
+                    }
+                    "closeSearchExport" -> {
+                        Engine.closeSearchExport(call.argument<Int>("id") ?: -1)
+                        result.success(null)
                     }
                     "searchPaths" -> {
                         val id = call.argument<Int>("id") ?: -1
@@ -200,6 +240,7 @@ class MainActivity : FlutterActivity() {
                     }
                     "hashFile" -> {
                         val path = call.argument<String>("path") ?: ""
+                        val reportProgress = call.argument<Boolean>("reportProgress") ?: true
                         val tInvoke = System.currentTimeMillis()
                         Engine.ioAsync({ m ->
                             main.post {
@@ -209,6 +250,7 @@ class MainActivity : FlutterActivity() {
                             }
                         }) {
                             FileOps.hashFile(path) { done, total ->
+                                if (!reportProgress) return@hashFile
                                 main.post {
                                     scanSink?.success(mapOf(
                                         "type" to "hashProgress",
@@ -255,6 +297,11 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(null)
                     }
+                    "hintChangedDirectories" -> {
+                        val paths = call.argument<List<String>>("paths").orEmpty()
+                        hintChangedDirectories(paths)
+                        result.success(null)
+                    }
                     "stopWatcher" -> {
                         // stop 只做短状态更新并把清理投递到 watcher 后台协调器。
                         // 与同一 MethodChannel 上后续的 start 保持调用顺序，避免 pause/resume 丢监听。
@@ -273,14 +320,47 @@ class MainActivity : FlutterActivity() {
                     "rename" -> {
                         val path = call.argument<String>("path") ?: ""
                         val newName = call.argument<String>("newName") ?: ""
-                        Engine.opAsync({ m -> main.post { result.success(m) } }) {
+                        Engine.opAsync({ m ->
+                            hintChangedDirectories(listOfNotNull(parentDirectory(path)))
+                            main.post { result.success(m) }
+                        }) {
                             val err = FileOps.rename(Engine.db, path, newName)
                             if (err == null) mapOf("ok" to true) else mapOf("ok" to false, "error" to err)
                         }
                     }
+                    "previewBatchRename", "batchRename" -> {
+                        val items = readBatchRenameItems(call)
+                        if (items == null) {
+                            result.error("INVALID_BATCH_RENAME", "重命名列表有误", null)
+                            return@setMethodCallHandler
+                        }
+                        if (call.method == "previewBatchRename") {
+                            Engine.ioAsync({ response ->
+                                main.post { result.success(response) }
+                            }) {
+                                val rows = BatchRename.prepare(items, FileOps::batchRenamePathStates)
+                                mapOf("ok" to true, "rows" to rows.map { it.toMap() })
+                            }
+                        } else {
+                            Engine.opAsync({ response ->
+                                if (response["attempted"] == true) {
+                                    hintChangedDirectories(items.mapNotNull { parentDirectory(it.path) })
+                                }
+                                main.post { result.success(response) }
+                            }) {
+                                val rows = BatchRename.prepare(items, FileOps::batchRenamePathStates)
+                                BatchRename.apply(rows) { path, name ->
+                                    FileOps.rename(Engine.db, path, name, trimName = false)
+                                }
+                            }
+                        }
+                    }
                     "delete" -> {
                         val paths = call.argument<List<String>>("paths") ?: emptyList()
-                        Engine.opAsync({ m -> main.post { result.success(m) } }) {
+                        Engine.opAsync({ m ->
+                            hintChangedDirectories(paths.mapNotNull(::parentDirectory))
+                            main.post { result.success(m) }
+                        }) {
                             val (ok, failed) = FileOps.delete(Engine.db, paths)
                             mapOf(
                                 "ok" to failed.isEmpty(),
@@ -295,19 +375,25 @@ class MainActivity : FlutterActivity() {
                     "mkdir" -> {
                         val path = call.argument<String>("path") ?: ""
                         Engine.ioAsync({ m -> main.post { result.success(m["ok"]) } }) {
-                            val ok = try {
-                                java.io.File(path).mkdirs()
-                            } catch (_: Throwable) {
-                                false
+                            val directory = File(path)
+                            val existingParent = generateSequence(directory.parentFile) { it.parentFile }
+                                .firstOrNull { it.isDirectory }
+                            try {
+                                mapOf("ok" to directory.mkdirs())
+                            } finally {
+                                hintChangedDirectories(listOfNotNull(existingParent?.path))
                             }
-                            mapOf("ok" to ok)
                         }
                     }
                     "transfer" -> {
                         val paths = call.argument<List<String>>("paths") ?: emptyList()
                         val destDir = call.argument<String>("destDir") ?: ""
                         val move = call.argument<Boolean>("move") ?: false
-                        Engine.opAsync({ m -> main.post { result.success(m) } }) {
+                        Engine.opAsync({ m ->
+                            val affected = if (move) paths.mapNotNull(::parentDirectory) else emptyList()
+                            hintChangedDirectories(affected + destDir)
+                            main.post { result.success(m) }
+                        }) {
                             val (ok, failed) = FileOps.transfer(Engine.db, paths, destDir, move)
                             mapOf(
                                 "ok" to failed.isEmpty(),
@@ -325,9 +411,52 @@ class MainActivity : FlutterActivity() {
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, "viewfile/scan")
             .setStreamHandler(object : EventChannel.StreamHandler {
-                override fun onListen(args: Any?, events: EventChannel.EventSink?) { scanSink = events }
-                override fun onCancel(args: Any?) { scanSink = null }
+                override fun onListen(args: Any?, events: EventChannel.EventSink?) {
+                    scanSink = events
+                    if (events != null) Engine.addIndexPublicationListener(onIndexPublished)
+                }
+
+                override fun onCancel(args: Any?) = detachScanSink()
             })
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        detachScanSink()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun detachScanSink() {
+        scanSink = null
+        Engine.removeIndexPublicationListener(onIndexPublished)
+    }
+
+    private fun hintChangedDirectories(paths: Collection<String>) {
+        val directories = paths.filterTo(LinkedHashSet()) {
+            it.startsWith('/') && !it.contains("!/")
+        }
+        if (directories.isNotEmpty()) Engine.hintChangedDirectories(directories)
+    }
+
+    private fun parentDirectory(path: String): String? =
+        if (path.startsWith('/')) File(path).parent else null
+
+    private fun readIndexScope(call: MethodCall, result: MethodChannel.Result): IndexScope? =
+        try {
+            IndexScope.fromChannel(call.argument<Map<*, *>>("indexScope"))
+        } catch (e: IllegalArgumentException) {
+            result.error("INVALID_INDEX_SCOPE", e.message, null)
+            null
+        }
+
+    private fun readBatchRenameItems(call: MethodCall): List<BatchRename.Item>? {
+        val data = call.argument<Any>("items") as? List<*> ?: return null
+        if (data.isEmpty()) return null
+        return data.map { value ->
+            val row = value as? Map<*, *> ?: return null
+            val path = row["path"] as? String ?: return null
+            val name = row["newName"] as? String ?: return null
+            BatchRename.Item(path, name)
+        }
     }
 
     private fun hasStoragePermission(): Boolean =

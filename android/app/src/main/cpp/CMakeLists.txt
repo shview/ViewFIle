@@ -5,6 +5,10 @@ project(vfwatch C)
 add_executable(vfwatch vfwatch.c)
 set_target_properties(vfwatch PROPERTIES PREFIX "lib" SUFFIX ".so")
 
+add_executable(vfscan vfscan.c)
+set_target_properties(vfscan PROPERTIES PREFIX "lib" SUFFIX ".so")
+target_compile_definitions(vfscan PRIVATE _DEFAULT_SOURCE _FILE_OFFSET_BITS=64)
+
 # ---------- vfunrar：RAR 列表/解压（unrar 官方源码，仅解压器用途） ----------
 project(vfunrar CXX)
 

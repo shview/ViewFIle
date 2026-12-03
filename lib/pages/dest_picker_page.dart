@@ -9,10 +9,12 @@ class DestPickerPage extends StatefulWidget {
     super.key,
     required this.title,
     this.initialDir = '/storage/emulated/0',
+    this.allowCreate = true,
   });
 
   final String title;
   final String initialDir;
+  final bool allowCreate;
 
   @override
   State<DestPickerPage> createState() => _DestPickerPageState();
@@ -177,11 +179,12 @@ class _DestPickerPageState extends State<DestPickerPage> {
               onPressed: _currentDir == '/storage/emulated/0' ? null : _navigateUp,
               icon: const Icon(Icons.arrow_upward),
             ),
-            IconButton(
-              tooltip: '新建文件夹',
-              onPressed: _newFolder,
-              icon: const Icon(Icons.create_new_folder_outlined),
-            ),
+            if (widget.allowCreate)
+              IconButton(
+                tooltip: '新建文件夹',
+                onPressed: _newFolder,
+                icon: const Icon(Icons.create_new_folder_outlined),
+              ),
           ],
         ),
         body: Column(

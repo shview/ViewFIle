@@ -2,10 +2,25 @@ package com.viewfile.viewfile.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DirtySyncPolicyTest {
+    @Test
+    fun yieldedFullSweepDispatchesPendingExactPathsBeforeRetry() {
+        val coalescer = WatcherSyncCoalescer()
+        val full = requireNotNull(coalescer.submit(null))
+        assertNull(coalescer.submit(setOf("/storage/emulated/0/Download/example")))
+        val next = requireNotNull(coalescer.complete(
+            full, successfulAndComplete = false, allowTrailing = true, yieldedForExact = true,
+        ))
+        assertEquals(WatcherSyncCause.TRAILING, next.cause)
+        assertNull(next.dirtyDirectories)
+        assertEquals(setOf("/storage/emulated/0/Download/example"), next.exactBeforeFull)
+        assertNull(coalescer.complete(next, successfulAndComplete = true, allowTrailing = true))
+    }
+
     @Test
     fun watcherReuseRequiresExactExpectedMode() {
         assertEquals(WatcherMode.MEDIA,

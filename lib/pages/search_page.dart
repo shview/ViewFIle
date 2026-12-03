@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show File, FileMode;
+import 'dart:io' show Directory, File, IOSink;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,12 +8,33 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../api/engine_api.dart';
 import '../utils/archive_support.dart';
 import '../utils/format.dart';
+import '../utils/recent_search_folders.dart';
+import '../utils/search_bookmarks.dart';
+import '../utils/search_csv.dart';
+import 'batch_rename_page.dart';
+import 'bookmarks_page.dart';
 import 'dest_picker_page.dart';
 import 'image_viewer_page.dart';
 import 'media_viewer_page.dart';
+import 'search_bookmarks_dialog.dart';
+import 'search_folder_sheet.dart';
 import 'text_preview_page.dart';
 
 const _kSdcard = '/storage/emulated/0';
+const _lastSevenDays = 'last7days';
+const _largeFileMb = 100;
+
+enum _ResultAction { browseParent, searchParent, copyPath }
+
+typedef _SearchArguments = ({
+  String query,
+  List<String>? scopes,
+  String sortKey,
+  bool sortDesc,
+  String? category,
+  bool hideDot,
+  bool caseSensitive,
+});
 
 const _imageExts = {
   'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp', 'dng', 'avif',
@@ -69,24 +90,34 @@ class _SearchPageState extends State<SearchPage> {
   String? _category;
   final _sizeMin = TextEditingController();
   final _sizeMax = TextEditingController();
-  String? _dateMode; // today/yesterday/thisweek/thismonth/thisyear
+  String? _dateMode;
   final _dateFrom = TextEditingController(); // yyyy-MM-dd
   final _dateTo = TextEditingController();
   bool _showHidden = false;
   bool _cfgExpanded = false;
+  bool _choosingFolder = false;
   int _pathLines = 3; // 路径显示行数：1/2/3，0=自适应完整展开
 
   String _sortKey = 'name';
   bool _sortDesc = false;
 
   String _scopeDir = _kSdcard;
+  Map<String, dynamic>? _appScope;
 
   // 结果（懒加载会话）
   int _sessId = -1;
   int _sessTotal = 0;
   static const _pageSize = 300;
   final _pages = <int, List<Map<dynamic, dynamic>>>{};
+  final _stalePages = <int>{};
+  final _pendingPages = <(int, int)>{};
+  StreamSubscription<Map<dynamic, dynamic>>? _indexEvents;
+  int _publishedRevision = -1;
+  bool _prefsLoaded = false;
+  bool _queryInFlight = false;
   int _querySeq = 0;
+  int _settledQuerySeq = -1;
+  _SearchArguments? _settledEngineQuery;
   bool _sessionRebuilding = false;
   bool _searching = false;
   List<Map<dynamic, dynamic>> _localResults = const []; // scope2 / appScope 入口
@@ -99,27 +130,44 @@ class _SearchPageState extends State<SearchPage> {
   String? _anchorPath;
   bool _exporting = false;
   int _exportDone = 0;
+  int _exportTotal = 0;
 
-  bool get _hasQuery => _q.text.trim().isNotEmpty;
+  bool get _hasQuery => _builtQuery.isNotEmpty || _category != null;
+
+  bool get _canExport =>
+      !_exporting && !_queryInFlight && _debounce?.isActive != true &&
+      _settledQuerySeq == _querySeq &&
+      (_sessId >= 0
+          ? _settledEngineQuery != null && _sessTotal > 0
+          : _localResults.isNotEmpty);
+
+  bool get _hasPanelFilters =>
+      _category != null || _caseSensitive || _dateMode != null ||
+      [_sizeMin, _sizeMax, _dateFrom, _dateTo].any((field) => field.text.isNotEmpty);
 
   @override
   void initState() {
     super.initState();
     _q.text = widget.initialQuery;
     _scopeDir = widget.initialDir;
+    _appScope = widget.appScope;
+    _indexEvents = _api.scanEvents().listen(_onIndexEvent, onError: (_) {});
     _loadPrefs();
     _loadHistory();
-    if (_hasQuery) {
-      _runQuery();
-    }
   }
 
-  // prefs 就绪后再跑一次：应用范围的空查询要显示入口目录，
-  // 且持久化的过滤条件(size/date)会影响首屏结果
+  void _onIndexEvent(Map<dynamic, dynamic> event) {
+    if (!mounted || event['type'] != 'indexPublished') return;
+    final revision = (event['revision'] as num?)?.toInt();
+    if (revision == null || revision <= _publishedRevision) return;
+    _publishedRevision = revision;
+    if (_prefsLoaded && _hasQuery) unawaited(_runQuery(seamless: true));
+  }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    _indexEvents?.cancel();
     _q.dispose();
     _focus.dispose();
     _sizeMin.dispose();
@@ -134,7 +182,7 @@ class _SearchPageState extends State<SearchPage> {
     if (!mounted) return;
     setState(() {
       _scopeMode = p.getInt('searchScope') ??
-          (widget.appScope != null ? 0 : 1);
+          (_appScope != null ? 0 : 1);
       _caseSensitive = p.getBool('searchCase') ?? false;
       final cat = p.getString('searchCategory');
       _category = (cat == null || cat.isEmpty) ? null : cat;
@@ -148,6 +196,7 @@ class _SearchPageState extends State<SearchPage> {
       _pathLines = p.getInt('pathLines') ?? 3;
       _sortKey = p.getString('sortKey') ?? 'name';
       _sortDesc = p.getBool('sortDesc') ?? false;
+      _prefsLoaded = true;
     });
     _runQuery();
   }
@@ -183,31 +232,66 @@ class _SearchPageState extends State<SearchPage> {
 
   // ---------- 查询 ----------
 
+  static final _datePattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
+  double? _sizeMb(TextEditingController field) {
+    final mb = double.tryParse(field.text.trim());
+    return mb != null && mb.isFinite && mb > 0 ? mb : null;
+  }
+
+  DateTime? _inputDate(TextEditingController field) {
+    final input = field.text.trim();
+    if (!_datePattern.hasMatch(input)) return null;
+    final date = DateTime.tryParse(input);
+    return date != null && _formatDate(date) == input ? date : null;
+  }
+
+  String _formatDate(DateTime date) =>
+      '${date.year.toString().padLeft(4, '0')}-${_two(date.month)}-${_two(date.day)}';
+
+  DateTime _dateOffset(DateTime date, int days) =>
+      DateTime(date.year, date.month, date.day + days);
+
   String get _builtQuery {
     final parts = <String>[_q.text.trim()];
-    final min = double.tryParse(_sizeMin.text.trim());
-    final max = double.tryParse(_sizeMax.text.trim());
-    if (min != null && min > 0) parts.add('>=${min.toStringAsFixed(0)}mb');
-    if (max != null && max > 0) parts.add('<=${max.toStringAsFixed(0)}mb');
-    if (_dateMode != null) parts.add(_dateMode!);
-    final dateRe = RegExp(r'^\d{4}-\d{2}-\d{2}$');
-    final from = _dateFrom.text.trim();
-    final to = _dateTo.text.trim();
-    if (dateRe.hasMatch(from)) parts.add('>$from');
-    if (dateRe.hasMatch(to)) parts.add('<=$to');
+    final min = _sizeMb(_sizeMin);
+    final max = _sizeMb(_sizeMax);
+    if (min != null) parts.add('>=${min.toStringAsFixed(0)}mb');
+    if (max != null) parts.add('<=${max.toStringAsFixed(0)}mb');
+    if (_dateMode == _lastSevenDays) {
+      final now = DateTime.now();
+      parts.add('>=${_formatDate(_dateOffset(now, -6))}');
+      parts.add('<=${_formatDate(now)}');
+    } else if (_dateMode != null) {
+      parts.add(_dateMode!);
+    }
+    final from = _inputDate(_dateFrom);
+    final to = _inputDate(_dateTo);
+    if (from != null) parts.add('>${_formatDate(from)}');
+    if (to != null) parts.add('<=${_formatDate(to)}');
     return parts.where((s) => s.isNotEmpty).join(' ');
   }
 
-  void _onQueryChanged(String v) {
+  void _onQueryChanged() {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 120), _runQuery);
+    setState(() {
+      ++_querySeq;
+      _queryInFlight = false;
+      _debounce = Timer(const Duration(milliseconds: 120), _runQuery);
+    });
   }
 
-  Future<void> _runQuery() async {
+  Future<void> _runQuery({bool seamless = false}) async {
+    if (!mounted || !_prefsLoaded) return;
+    _debounce?.cancel();
+    final seq = ++_querySeq;
+    _queryInFlight = false;
     // 按应用检索的空查询：显示入口目录
-    if (widget.appScope != null && !_hasQuery) {
-      final dirs = List<String>.from(widget.appScope!['dirs']);
+    if (_appScope != null && !_hasQuery) {
+      final dirs = List<String>.from(_appScope!['dirs']);
       setState(() {
+        _settledQuerySeq = seq;
+        _settledEngineQuery = null;
         _localResults = dirs
             .map((d) => <dynamic, dynamic>{
                   'path': d,
@@ -223,41 +307,97 @@ class _SearchPageState extends State<SearchPage> {
             .toList();
         _viewBase = _localResults;
         _sessId = -1;
+        _sessTotal = 0;
+        _searching = false;
         _pages.clear();
+        _stalePages.clear();
       });
       return;
     }
     if (!_hasQuery) {
       setState(() {
+        _settledQuerySeq = seq;
+        _settledEngineQuery = null;
         _localResults = const [];
         _sessId = -1;
         _sessTotal = 0;
+        _searching = false;
         _pages.clear();
+        _stalePages.clear();
       });
       return;
     }
     // 当前界面：在基底内本地过滤
-    if (widget.appScope == null && _scopeMode == 2) {
-      final needle = _q.text.trim().toLowerCase();
+    if (_appScope == null && _scopeMode == 2) {
+      final text = _q.text.trim();
+      final needle = _caseSensitive ? text : text.toLowerCase();
+      final min = _sizeMb(_sizeMin);
+      final max = _sizeMb(_sizeMax);
+      final (from, to) = _localDateBounds(DateTime.now());
       setState(() {
-        _localResults = _viewBase
-            .where((e) => _matchLocal(e, needle))
-            .toList();
+        _settledQuerySeq = seq;
+        _settledEngineQuery = null;
+        _localResults = _viewBase.where((e) {
+          final size = (e['size'] as num?) ?? 0;
+          final modified = (e['mtime'] as num?) ?? 0;
+          return (min == null || size >= min.roundToDouble() * 1048576) &&
+              (max == null || size <= max.roundToDouble() * 1048576) &&
+              (from == null || modified >= from) &&
+              (to == null || modified < to) &&
+              _matchLocal(e, needle);
+        }).toList();
         _sessId = -1;
+        _sessTotal = 0;
+        _searching = false;
         _pages.clear();
+        _stalePages.clear();
       });
       return;
     }
-    List<String>? scopes;
-    if (widget.appScope != null) {
-      scopes = List<String>.from(widget.appScope!['dirs']);
-    } else if (_scopeMode == 0) {
-      scopes = [_scopeDir];
+    final arguments = _captureSearchArguments();
+    setState(() {
+      _queryInFlight = true;
+      if (!seamless) _searching = true;
+    });
+    try {
+      final r = await _startEngineQuery(arguments);
+      if (!mounted || seq != _querySeq) return;
+      final total = (r['total'] as num?)?.toInt() ?? 0;
+      setState(() {
+        _sessId = (r['id'] as num?)?.toInt() ?? -1;
+        _settledQuerySeq = seq;
+        _settledEngineQuery = _sessId >= 0 ? arguments : null;
+        _sessTotal = total;
+        _searching = false;
+        _localResults = const [];
+        _stalePages.clear();
+        if (seamless && total > 0) {
+          // 保留旧页，滚动到的页有新数据时原位替换。
+          _pages.removeWhere((page, _) => page * _pageSize >= total);
+          _stalePages.addAll(_pages.keys);
+        } else {
+          _pages.clear();
+        }
+      });
+    } catch (error) {
+      if (mounted && seq == _querySeq) {
+        setState(() => _searching = false);
+        debugPrint('[ViewFile] 搜索失败: $error');
+      }
+    } finally {
+      if (seq == _querySeq) _queryInFlight = false;
     }
-    final seq = ++_querySeq;
-    setState(() => _searching = true);
-    final r = await _api.searchStart(
-      _builtQuery,
+  }
+
+  _SearchArguments _captureSearchArguments() {
+    List<String>? scopes;
+    if (_appScope != null) {
+      scopes = List<String>.unmodifiable(_appScope!['dirs'] as List);
+    } else if (_scopeMode == 0) {
+      scopes = List.unmodifiable([_scopeDir]);
+    }
+    return (
+      query: _builtQuery,
       scopes: scopes,
       sortKey: _sortKey,
       sortDesc: _sortDesc,
@@ -265,14 +405,44 @@ class _SearchPageState extends State<SearchPage> {
       hideDot: !_showHidden,
       caseSensitive: _caseSensitive,
     );
-    if (!mounted || seq != _querySeq) return;
-    setState(() {
-      _sessId = (r['id'] as num?)?.toInt() ?? -1;
-      _sessTotal = (r['total'] as num?)?.toInt() ?? 0;
-      _searching = false;
-      _localResults = const [];
-      _pages.clear();
-    });
+  }
+
+  Future<Map<String, dynamic>> _startEngineQuery(
+    _SearchArguments arguments, {
+    bool forExport = false,
+  }) => _api.searchStart(
+    arguments.query,
+    scopes: arguments.scopes,
+    sortKey: arguments.sortKey,
+    sortDesc: arguments.sortDesc,
+    category: arguments.category,
+    hideDot: arguments.hideDot,
+    caseSensitive: arguments.caseSensitive,
+    forExport: forExport,
+  );
+
+  (int?, int?) _localDateBounds(DateTime now) {
+    final tomorrow = _dateOffset(now, 1);
+    var (DateTime? from, DateTime? to) = switch (_dateMode) {
+      'today' => (_dateOffset(now, 0), tomorrow),
+      'yesterday' => (_dateOffset(now, -1), _dateOffset(now, 0)),
+      'thisweek' => (_dateOffset(now, 1 - now.weekday), tomorrow),
+      'thismonth' => (DateTime(now.year, now.month), tomorrow),
+      'thisyear' => (DateTime(now.year), tomorrow),
+      _lastSevenDays => (_dateOffset(now, -6), tomorrow),
+      _ => (null, null),
+    };
+    final customFrom = _inputDate(_dateFrom);
+    if (customFrom != null) {
+      final firstDay = _dateOffset(customFrom, 1);
+      if (from == null || firstDay.isAfter(from)) from = firstDay;
+    }
+    final customTo = _inputDate(_dateTo);
+    if (customTo != null) {
+      final nextDay = _dateOffset(customTo, 1);
+      if (to == null || nextDay.isBefore(to)) to = nextDay;
+    }
+    return (from?.millisecondsSinceEpoch, to?.millisecondsSinceEpoch);
   }
 
   bool _matchLocal(Map e, String needle) {
@@ -311,35 +481,42 @@ class _SearchPageState extends State<SearchPage> {
     if (i >= _sessTotal) return null;
     final page = i ~/ _pageSize;
     final rows = _pages[page];
-    if (rows == null) {
-      _fetchPage(page);
-      return null;
-    }
+    if (rows == null || _stalePages.contains(page)) _fetchPage(page);
+    if (rows == null) return null;
     final idx = i - page * _pageSize;
     return idx < rows.length ? rows[idx] : null;
   }
 
   Future<void> _fetchPage(int page) async {
-    if (_pages.containsKey(page)) return;
-    _pages[page] = const [];
     final id = _sessId;
-    final rows = await _api.searchPage(id, page * _pageSize, _pageSize);
-    if (!mounted) return;
-    if (_sessId != id) {
-      _pages.remove(page);
-      return;
-    }
-    if (rows.isEmpty && page * _pageSize < _sessTotal) {
-      _pages.remove(page);
-      if (_sessionRebuilding) return;
-      _sessionRebuilding = true;
-      await _runQuery();
-      _sessionRebuilding = false;
-      return;
-    }
-    setState(() => _pages[page] = rows);
-    while (_pages.length > 48) {
-      _pages.remove(_pages.keys.first);
+    final request = (id, page);
+    if (id < 0 || !_pendingPages.add(request)) return;
+    try {
+      final rows = await _api.searchPage(id, page * _pageSize, _pageSize);
+      if (!mounted || id != _sessId) return;
+      if (rows.isEmpty && page * _pageSize < _sessTotal) {
+        if (_sessionRebuilding || _queryInFlight) return;
+        _sessionRebuilding = true;
+        try {
+          await _runQuery(seamless: true);
+        } finally {
+          _sessionRebuilding = false;
+        }
+        return;
+      }
+      setState(() {
+        _pages[page] = rows;
+        _stalePages.remove(page);
+        while (_pages.length > 48) {
+          final first = _pages.keys.first;
+          _pages.remove(first);
+          _stalePages.remove(first);
+        }
+      });
+    } catch (error) {
+      debugPrint('[ViewFile] 搜索分页失败: $error');
+    } finally {
+      _pendingPages.remove(request);
     }
   }
 
@@ -497,64 +674,100 @@ class _SearchPageState extends State<SearchPage> {
 
   /// 全量结果导出到 Download/viewfile_export_*.csv（UTF-8 BOM，Excel 兼容）
   Future<void> _exportCsv() async {
-    if (_exporting) return;
-    if (_sessId < 0 && _localResults.isEmpty) return;
+    if (!_canExport) return;
+    final arguments = _sessId >= 0 ? _settledEngineQuery : null;
+    final localRows = _localResults;
+    var total = arguments == null ? localRows.length : _sessTotal;
     setState(() {
       _exporting = true;
       _exportDone = 0;
+      _exportTotal = total;
     });
+
+    final now = DateTime.now();
+    final date = '${now.year}${_two(now.month)}${_two(now.day)}';
+    final time = '${_two(now.hour)}${_two(now.minute)}${_two(now.second)}';
+    final name = 'viewfile_export_${date}_${time}_${now.microsecondsSinceEpoch}.csv';
+    const download = '$_kSdcard/Download';
+    final partial = File('$download/.$name.part');
+    IOSink? sink;
+    var exportId = -1;
     try {
-      final now = DateTime.now();
-      final name =
-          'viewfile_export_${now.year}${_two(now.month)}${_two(now.day)}_${_two(now.hour)}${_two(now.minute)}${_two(now.second)}.csv';
-      final f = File('/storage/emulated/0/Download/$name');
-      final sink = f.openWrite(mode: FileMode.write);
-      sink.write('\ufeff名称,路径,类型,大小(字节),修改时间\r\n');
-      String esc(Object? v) {
-        final s = v?.toString() ?? '';
-        if (s.contains(',') || s.contains('"') || s.contains('\n')) {
-          return '"${s.replaceAll('"', '""')}"';
-        }
-        return s;
+      if (arguments != null) {
+        final pinned = await _startEngineQuery(arguments, forExport: true);
+        exportId = (pinned['id'] as num?)?.toInt() ?? -1;
+        if (exportId < 0) throw StateError('已有导出任务正在进行');
+        total = (pinned['total'] as num?)?.toInt() ?? 0;
+        if (total == 0) throw StateError('当前查询没有可导出的结果');
+        if (mounted) setState(() => _exportTotal = total);
       }
-      void row(Map e) {
-        sink.write('${esc(e['name'])},${esc(e['path'])},'
-            '${e['isDir'] == true ? '文件夹' : '文件'},'
-            '${esc(e['size'] ?? 0)},'
-            '${esc(fmtDate(((e['mtime'] as num?)?.toInt() ?? 0)))}\r\n');
+      final output = partial.openWrite();
+      sink = output;
+      unawaited(output.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+      output.write('\ufeff名称,路径,类型,大小(字节),修改时间\r\n');
+
+      void writeRow(Map row) {
+        final name = escapeSearchCsvCell(row['name'], spreadsheetText: true);
+        final path = escapeSearchCsvCell(row['path']);
+        final modified = escapeSearchCsvCell(fmtDate(((row['mtime'] as num?)?.toInt() ?? 0)));
+        output.write('$name,$path,'
+            '${row['isDir'] == true ? '文件夹' : '文件'},'
+            '${(row['size'] as num?)?.toInt() ?? 0},'
+            '$modified\r\n');
       }
-      if (_sessId >= 0) {
-        var offset = 0;
-        while (offset < _sessTotal) {
-          final page = await _api.searchPage(_sessId, offset, 500);
-          if (page.isEmpty) break;
-          for (final e in page) {
-            row(e);
-          }
-          offset += page.length;
-          if (mounted) setState(() => _exportDone = offset);
+
+      var offset = 0;
+      while (offset < total) {
+        final end = (offset + 500).clamp(offset, total);
+        final rows = exportId >= 0
+            ? await _api.searchPage(exportId, offset, end - offset)
+            : localRows.sublist(offset, end);
+        if (rows.length != end - offset) {
+          throw StateError('搜索会话已更新，请重新导出');
         }
-      } else {
-        for (final e in _localResults) {
-          row(e);
-        }
-        if (mounted) setState(() => _exportDone = _localResults.length);
+        rows.forEach(writeRow);
+        await output.flush();
+        offset = end;
+        if (mounted) setState(() => _exportDone = offset);
       }
-      await sink.flush();
-      await sink.close();
+      await output.close();
+      sink = null;
+      await partial.rename('$download/$name');
+      unawaited(_api.hintChangedDirectories({download}).catchError((Object e) {
+        debugPrint('[ViewFile] 导出目录对账失败: $e');
+      }));
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('已导出 $_exportDone 条到 Download/$name'),
+          content: Text('已导出 $total 条到 Download/$name'),
           duration: const Duration(seconds: 3),
         ));
       }
-    } catch (t) {
+    } catch (error) {
+      var detail = '$error';
+      try {
+        await sink?.close();
+      } catch (_) {
+        // 文件仍由下方清理。
+      }
+      try {
+        if (await partial.exists()) await partial.delete();
+      } catch (_) {
+        detail += '（暂存文件清理失败）';
+      }
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('导出失败：$t')));
+            .showSnackBar(SnackBar(content: Text('导出失败：$detail')));
       }
+    } finally {
+      if (exportId >= 0) {
+        try {
+          await _api.closeSearchExport(exportId);
+        } catch (error) {
+          debugPrint('[ViewFile] 释放导出会话失败: $error');
+        }
+      }
+      if (mounted) setState(() => _exporting = false);
     }
-    if (mounted) setState(() => _exporting = false);
   }
 
   static String _two(int v) => v.toString().padLeft(2, '0');
@@ -568,6 +781,7 @@ class _SearchPageState extends State<SearchPage> {
     final name = e['name'] as String? ?? '';
     final isDir = e['isDir'] == true;
     if (isDir) {
+      unawaited(RecentSearchFolders.remember(path));
       Navigator.pop(context);
       widget.onBrowse?.call(path);
       return;
@@ -624,16 +838,189 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _scopeTo(String dir) {
+    if (!RecentSearchFolders.isFolderPath(dir)) return;
+    _focus.unfocus();
     setState(() {
+      _appScope = null;
       _scopeMode = 0;
       _scopeDir = dir;
+      _viewBase = const [];
     });
-    _saveCfg();
-    if (_hasQuery) _runQuery();
+    unawaited(RecentSearchFolders.remember(dir));
+    _filtersChanged();
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text('已限定在 ${dir.substring(dir.lastIndexOf('/') + 1)} 内搜索'),
+      content: Text('搜索范围：$dir'),
       duration: const Duration(seconds: 1),
     ));
+  }
+
+  Future<void> _chooseFolder() async {
+    if (_choosingFolder) return;
+    _choosingFolder = true;
+    _focus.unfocus();
+    try {
+      final [recent, bookmarks] = await Future.wait([
+        RecentSearchFolders.load(),
+        Bookmarks.load(),
+      ]);
+      if (!mounted) return;
+      final picked = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        showDragHandle: true,
+        builder: (_) => SearchFolderSheet(
+          recent: recent,
+          bookmarks: bookmarks.where(RecentSearchFolders.isFolderPath).toList(),
+          selected: _appScope == null && _scopeMode == 0 ? _scopeDir : null,
+        ),
+      );
+      if (!mounted || picked == null) return;
+      if (picked.isEmpty) {
+        final dir = await Navigator.push<String>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => const DestPickerPage(
+              title: '选择搜索目录',
+              allowCreate: false,
+            ),
+          ),
+        );
+        if (mounted && dir != null) _scopeTo(dir);
+        return;
+      }
+
+      // The existing bookmark list can also contain regular files.
+      var dir = picked;
+      if (await File(picked).exists()) {
+        dir = RecentSearchFolders.parentOf(picked) ?? picked;
+      }
+      if (await Directory(dir).exists()) {
+        if (mounted) _scopeTo(dir);
+        return;
+      }
+      final response = await _api.listDir(dir);
+      if (!mounted) return;
+      if (response['ok'] == true) {
+        _scopeTo(dir);
+      } else {
+        _notify('无法使用该搜索目录：$dir');
+      }
+    } catch (_) {
+      if (mounted) _notify('无法读取搜索目录');
+    } finally {
+      _choosingFolder = false;
+    }
+  }
+
+  void _filtersChanged() {
+    unawaited(_saveCfg());
+    unawaited(_runQuery());
+  }
+
+  void _toggleRecentDates(bool enabled) {
+    _focus.unfocus();
+    setState(() {
+      _dateMode = enabled ? _lastSevenDays : null;
+      _dateFrom.clear();
+      _dateTo.clear();
+    });
+    _filtersChanged();
+  }
+
+  bool get _largeFilesSelected => _sizeMb(_sizeMin) == _largeFileMb;
+
+  void _toggleLargeFiles(bool enabled) {
+    _focus.unfocus();
+    setState(() => _sizeMin.text = enabled ? '$_largeFileMb' : '');
+    _filtersChanged();
+  }
+
+  void _clearPanelFilters() {
+    _focus.unfocus();
+    setState(() {
+      _category = null;
+      _caseSensitive = false;
+      _sizeMin.clear();
+      _sizeMax.clear();
+      _dateMode = null;
+      _dateFrom.clear();
+      _dateTo.clear();
+    });
+    _filtersChanged();
+  }
+
+  void _notify(String message) => ScaffoldMessenger.of(
+    context,
+  ).showSnackBar(SnackBar(content: Text(message)));
+
+  Future<void> _resultAction(_ResultAction action, String path, String? parent) async {
+    switch (action) {
+      case _ResultAction.browseParent:
+        if (parent == null || widget.onBrowse == null) return;
+        _focus.unfocus();
+        unawaited(RecentSearchFolders.remember(parent));
+        Navigator.pop(context);
+        widget.onBrowse?.call(parent);
+      case _ResultAction.searchParent:
+        if (parent != null) _scopeTo(parent);
+      case _ResultAction.copyPath:
+        await Clipboard.setData(ClipboardData(text: path));
+        if (mounted) _notify('已复制完整路径');
+    }
+  }
+
+  Widget _buildQuickFilters(ThemeData theme) {
+    final activeScope = _appScope != null
+        ? '应用：${_appScope!['label']}'
+        : switch (_scopeMode) {
+            0 => '目录：$_scopeDir',
+            2 => '范围：当前界面',
+            _ => null,
+          };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            children: [
+              ActionChip(
+                avatar: const Icon(Icons.folder_open_outlined, size: 18),
+                label: const Text('搜索目录'),
+                onPressed: _prefsLoaded ? _chooseFolder : null,
+              ),
+              FilterChip(
+                label: const Text('最近 7 天'),
+                selected: _dateMode == _lastSevenDays,
+                onSelected: _prefsLoaded ? _toggleRecentDates : null,
+              ),
+              FilterChip(
+                label: const Text('≥100 MB'),
+                selected: _largeFilesSelected,
+                onSelected: _prefsLoaded ? _toggleLargeFiles : null,
+              ),
+              if (_hasPanelFilters)
+                ActionChip(
+                  label: const Text('清除筛选'),
+                  onPressed: _clearPanelFilters,
+                ),
+            ],
+          ),
+          if (activeScope != null)
+            Tooltip(
+              message: activeScope,
+              child: Text(
+                activeScope,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   // ---------- UI ----------
@@ -650,17 +1037,24 @@ class _SearchPageState extends State<SearchPage> {
         appBar: _selecting ? _buildSelectBar(theme) : _buildSearchBar(theme),
         body: Column(
           children: [
-            if (!_selecting && _cfgExpanded) _buildCfgPanel(theme),
-            if (!_selecting && _showHistory()) _buildHistory(theme),
+            if (!_selecting) _buildQuickFilters(theme),
+            if (!_selecting && _cfgExpanded)
+              Flexible(
+                flex: 3,
+                child: SingleChildScrollView(child: _buildCfgPanel(theme)),
+              ),
+            if (!_selecting && _showHistory())
+              Flexible(
+                flex: 2,
+                child: SingleChildScrollView(child: _buildHistory(theme)),
+              ),
             if (_exporting)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                 child: Column(
                   children: [
                     LinearProgressIndicator(
-                      value: _sessTotal > 0
-                          ? (_exportDone / _sessTotal).clamp(0.0, 1.0)
-                          : null,
+                      value: (_exportDone / _exportTotal).clamp(0.0, 1.0),
                       minHeight: 3,
                     ),
                     const SizedBox(height: 2),
@@ -704,10 +1098,7 @@ class _SearchPageState extends State<SearchPage> {
           focusNode: _focus,
           autofocus: widget.initialQuery.isEmpty,
           enabled: !_selecting,
-          onChanged: (v) {
-            setState(() {});
-            _onQueryChanged(v);
-          },
+          onChanged: (_) => _onQueryChanged(),
           onSubmitted: (v) {
             _recordHistory();
             _focus.unfocus();
@@ -715,8 +1106,8 @@ class _SearchPageState extends State<SearchPage> {
           },
           textInputAction: TextInputAction.search,
           decoration: InputDecoration(
-            hintText: widget.appScope != null
-                ? '在 ${widget.appScope!['label']} 内搜索…'
+            hintText: _appScope != null
+                ? '在 ${_appScope!['label']} 内搜索…'
                 : '搜索文件名，支持语法（>10mb today）…',
             prefixIcon: const Icon(Icons.search, size: 20),
             suffixIcon: _q.text.isEmpty
@@ -744,7 +1135,7 @@ class _SearchPageState extends State<SearchPage> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2))
               : const Icon(Icons.ios_share),
-          onPressed: _exporting ? null : _exportCsv,
+          onPressed: _canExport ? _exportCsv : null,
         ),
         IconButton(
           tooltip: '排序',
@@ -753,8 +1144,14 @@ class _SearchPageState extends State<SearchPage> {
         ),
         IconButton(
           tooltip: _cfgExpanded ? '收起筛选' : '展开筛选',
-          icon: Icon(_cfgExpanded ? Icons.expand_less : Icons.tune),
-          onPressed: () => setState(() => _cfgExpanded = !_cfgExpanded),
+          icon: Badge(
+            isLabelVisible: _hasPanelFilters,
+            child: Icon(_cfgExpanded ? Icons.expand_less : Icons.tune),
+          ),
+          onPressed: () {
+            if (!_cfgExpanded) _focus.unfocus();
+            setState(() => _cfgExpanded = !_cfgExpanded);
+          },
         ),
       ],
     );
@@ -778,6 +1175,17 @@ class _SearchPageState extends State<SearchPage> {
             tooltip: '反选', icon: const Icon(Icons.flip), onPressed: _invertSelection),
       ],
     );
+  }
+
+  Future<void> _batchRenameSelected() async {
+    if (_selected.isEmpty) return;
+    final result = await Navigator.push<BatchRenameResult>(
+      context,
+      MaterialPageRoute(builder: (_) => BatchRenamePage(paths: _selected.toList())),
+    );
+    if (!mounted || result?.refresh != true) return;
+    _exitSelection();
+    if (_hasQuery) _runQuery();
   }
 
   Widget _buildBottomBar(ThemeData theme) {
@@ -814,6 +1222,8 @@ class _SearchPageState extends State<SearchPage> {
                   () => _transferSel(move: false)),
               action(Icons.drive_file_move_outlined, '移动到',
                   () => _transferSel(move: true)),
+              action(Icons.drive_file_rename_outline, '重命名',
+                  _batchRenameSelected, enabled: _selected.isNotEmpty),
               action(Icons.delete, '删除', _deleteSel,
                   color: theme.colorScheme.error),
             ],
@@ -862,7 +1272,7 @@ class _SearchPageState extends State<SearchPage> {
         ],
       ),
     );
-    if (v == null) return;
+    if (!mounted || v == null) return;
     setState(() {
       if (v == 'desc') {
         _sortDesc = !_sortDesc;
@@ -870,10 +1280,61 @@ class _SearchPageState extends State<SearchPage> {
         _sortKey = v;
       }
     });
+    if (_hasQuery && (_appScope != null || _scopeMode != 2)) {
+      unawaited(_runQuery());
+    }
     final p = await SharedPreferences.getInstance();
     await p.setString('sortKey', _sortKey);
     await p.setBool('sortDesc', _sortDesc);
-    if (_hasQuery && _sessId >= 0) _runQuery();
+  }
+
+  Future<void> _openSearchBookmarks() async {
+    final bookmark = await showDialog<SearchBookmark>(
+      context: context,
+      builder: (_) => SearchBookmarksDialog(
+        bookmarkCurrent: _appScope != null || _scopeMode != 2
+            ? (name) => SearchBookmark(
+                name: name,
+                query: _q.text,
+                directory: _appScope == null && _scopeMode == 0
+                    ? _scopeDir
+                    : null,
+                appScope: _appScope,
+                caseSensitive: _caseSensitive,
+                category: _category,
+                sizeMin: _sizeMin.text,
+                sizeMax: _sizeMax.text,
+                dateMode: _dateMode,
+                dateFrom: _dateFrom.text,
+                dateTo: _dateTo.text,
+                showHidden: _showHidden,
+                sortKey: _sortKey,
+                sortDesc: _sortDesc,
+              )
+            : null,
+      ),
+    );
+    if (!mounted || bookmark == null) return;
+    _focus.unfocus();
+    setState(() {
+      _q.text = bookmark.query;
+      _scopeMode = bookmark.directory == null ? 1 : 0;
+      _scopeDir = bookmark.directory ?? widget.initialDir;
+      _appScope = bookmark.appScope;
+      _caseSensitive = bookmark.caseSensitive;
+      _category = bookmark.category;
+      _sizeMin.text = bookmark.sizeMin;
+      _sizeMax.text = bookmark.sizeMax;
+      _dateMode = bookmark.dateMode;
+      _dateFrom.text = bookmark.dateFrom;
+      _dateTo.text = bookmark.dateTo;
+      _showHidden = bookmark.showHidden;
+      _sortKey = bookmark.sortKey;
+      _sortDesc = bookmark.sortDesc;
+      _cfgExpanded = false;
+      _viewBase = const [];
+    });
+    await _runQuery();
   }
 
   Widget _buildCfgPanel(ThemeData theme) {
@@ -884,7 +1345,12 @@ class _SearchPageState extends State<SearchPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (widget.appScope == null)
+            TextButton.icon(
+              onPressed: _prefsLoaded ? _openSearchBookmarks : null,
+              icon: const Icon(Icons.bookmarks_outlined, size: 18),
+              label: const Text('搜索书签'),
+            ),
+            if (_appScope == null)
               Row(
                 children: [
                   Text('范围', style: theme.textTheme.labelSmall),
@@ -901,18 +1367,16 @@ class _SearchPageState extends State<SearchPage> {
                       style: const ButtonStyle(
                           visualDensity: VisualDensity.compact),
                       onSelectionChanged: (s) {
-                        if (s.first == 2 &&
-                            _viewBase.isEmpty &&
-                            _sessTotal > 0) {
-                          // 进入“当前界面”：以当前结果为基底
-                          _viewBase = [
-                            for (var i = 0; i < _sessTotal; i++)
-                              if (_lazyRowAt(i) != null) _lazyRowAt(i)!,
+                        if (s.first == 2) {
+                          final loadedPages = _pages.keys
+                              .where((page) => !_stalePages.contains(page))
+                              .toList()..sort();
+                          _viewBase = _sessId < 0 ? _localResults : [
+                            for (final page in loadedPages) ..._pages[page]!,
                           ];
                         }
                         setState(() => _scopeMode = s.first);
-                        _saveCfg();
-                        if (_hasQuery) _runQuery();
+                        _filtersChanged();
                       },
                     ),
                   ),
@@ -942,8 +1406,7 @@ class _SearchPageState extends State<SearchPage> {
                       visualDensity: VisualDensity.compact,
                       onSelected: (_) {
                         setState(() => _category = cat);
-                        _saveCfg();
-                        if (_hasQuery) _runQuery();
+                        _filtersChanged();
                       },
                     ),
                 ],
@@ -965,7 +1428,10 @@ class _SearchPageState extends State<SearchPage> {
                     decoration: const InputDecoration(
                         isDense: true, hintText: '最小'),
                     style: const TextStyle(fontSize: 12),
-                    onChanged: (_) => _onQueryChanged(''),
+                    onChanged: (_) {
+                      unawaited(_saveCfg());
+                      _onQueryChanged();
+                    },
                   ),
                 ),
                 const Text(' — '),
@@ -977,7 +1443,10 @@ class _SearchPageState extends State<SearchPage> {
                     decoration: const InputDecoration(
                         isDense: true, hintText: '最大'),
                     style: const TextStyle(fontSize: 12),
-                    onChanged: (_) => _onQueryChanged(''),
+                    onChanged: (_) {
+                      unawaited(_saveCfg());
+                      _onQueryChanged();
+                    },
                   ),
                 ),
                 const SizedBox(width: 6),
@@ -1001,8 +1470,8 @@ class _SearchPageState extends State<SearchPage> {
                     style: const TextStyle(fontSize: 12),
                     onChanged: (_) {
                       setState(() => _dateMode = null); // 自定义时清快捷
-                      _saveCfg();
-                      _onQueryChanged('');
+                      unawaited(_saveCfg());
+                      _onQueryChanged();
                     },
                   ),
                 ),
@@ -1019,8 +1488,8 @@ class _SearchPageState extends State<SearchPage> {
                     style: const TextStyle(fontSize: 12),
                     onChanged: (_) {
                       setState(() => _dateMode = null);
-                      _saveCfg();
-                      _onQueryChanged('');
+                      unawaited(_saveCfg());
+                      _onQueryChanged();
                     },
                   ),
                 ),
@@ -1038,6 +1507,7 @@ class _SearchPageState extends State<SearchPage> {
                     ('today', '今天'),
                     ('yesterday', '昨天'),
                     ('thisweek', '本周'),
+                    (_lastSevenDays, '最近 7 天'),
                     ('thismonth', '本月'),
                     ('thisyear', '今年'),
                   ])
@@ -1048,14 +1518,10 @@ class _SearchPageState extends State<SearchPage> {
                       onSelected: (_) {
                         setState(() {
                           _dateMode = m;
-                          if (m != null) {
-                            // 选快捷时清自定义范围
-                            _dateFrom.clear();
-                            _dateTo.clear();
-                          }
+                          _dateFrom.clear();
+                          _dateTo.clear();
                         });
-                        _saveCfg();
-                        if (_hasQuery) _runQuery();
+                        _filtersChanged();
                       },
                     ),
                 ],
@@ -1066,8 +1532,7 @@ class _SearchPageState extends State<SearchPage> {
               value: _caseSensitive,
               onChanged: (v) {
                 setState(() => _caseSensitive = v);
-                _saveCfg();
-                if (_hasQuery) _runQuery();
+                _filtersChanged();
               },
               title: const Text('区分大小写', style: TextStyle(fontSize: 13)),
               dense: true,
@@ -1078,9 +1543,9 @@ class _SearchPageState extends State<SearchPage> {
               value: _showHidden,
               onChanged: (v) async {
                 setState(() => _showHidden = v);
+                if (_hasQuery) unawaited(_runQuery());
                 final p = await SharedPreferences.getInstance();
                 await p.setBool('showHidden', v);
-                if (_hasQuery) _runQuery();
               },
               title: const Text('显示隐藏文件', style: TextStyle(fontSize: 13)),
               dense: true,
@@ -1094,8 +1559,8 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   bool _showHistory() {
-    if (!_focus.hasFocus || widget.appScope != null) return false;
-    if (_q.text.trim().isNotEmpty) return false;
+    if (!_focus.hasFocus || _appScope != null) return false;
+    if (_hasQuery) return false;
     return _history.isNotEmpty;
   }
 
@@ -1110,7 +1575,7 @@ class _SearchPageState extends State<SearchPage> {
             InkWell(
               onTap: () {
                 _q.text = h;
-                _onQueryChanged(h);
+                _onQueryChanged();
                 _focus.unfocus();
               },
               child: Padding(
@@ -1148,7 +1613,7 @@ class _SearchPageState extends State<SearchPage> {
         return Center(
           child: _hasQuery
               ? Text('无匹配结果', style: theme.textTheme.bodySmall)
-              : Text('输入关键词开始搜索', style: theme.textTheme.bodySmall),
+              : Text('输入关键词或选择筛选', style: theme.textTheme.bodySmall),
         );
       }
       return ListView.builder(
@@ -1202,6 +1667,7 @@ class _SearchPageState extends State<SearchPage> {
   Widget _tile(ThemeData theme, Map<dynamic, dynamic> e) {
     final isDir = e['isDir'] == true;
     final path = e['path'] as String? ?? '';
+    final parent = RecentSearchFolders.parentOf(path);
     final name = e['name'] as String? ?? '';
     final (label, icon, color) = describe(name, isDir,
         folderColor: theme.colorScheme.primary);
@@ -1247,10 +1713,10 @@ class _SearchPageState extends State<SearchPage> {
         overflow: TextOverflow.ellipsis,
       ),
       // 多选时也保留路径与大小（路径点击收敛仅在非多选生效）
-      subtitle: _selecting
+      subtitle: _selecting || parent == null
           ? pathText
           : GestureDetector(
-              onTap: () => _scopeTo(path.substring(0, path.lastIndexOf('/'))),
+              onTap: () => _scopeTo(parent),
               child: Row(
                 children: [
                   Flexible(child: pathText),
@@ -1259,9 +1725,37 @@ class _SearchPageState extends State<SearchPage> {
                 ],
               ),
             ),
-      trailing: Text(
-        isDir ? '' : fmtSize(((e['size'] as num?)?.toInt() ?? 0)),
-        style: theme.textTheme.bodySmall?.copyWith(fontSize: 11),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!isDir)
+            Text(
+              fmtSize(((e['size'] as num?)?.toInt() ?? 0)),
+              style: theme.textTheme.bodySmall?.copyWith(fontSize: 11),
+            ),
+          if (!_selecting && path.isNotEmpty)
+            PopupMenuButton<_ResultAction>(
+              tooltip: '结果操作',
+              icon: const Icon(Icons.more_vert, size: 20),
+              onSelected: (action) => _resultAction(action, path, parent),
+              itemBuilder: (_) => [
+                if (parent != null && widget.onBrowse != null)
+                  const PopupMenuItem(
+                    value: _ResultAction.browseParent,
+                    child: Text('打开所在目录'),
+                  ),
+                if (parent != null)
+                  const PopupMenuItem(
+                    value: _ResultAction.searchParent,
+                    child: Text('在所在目录搜索'),
+                  ),
+                const PopupMenuItem(
+                  value: _ResultAction.copyPath,
+                  child: Text('复制完整路径'),
+                ),
+              ],
+            ),
+        ],
       ),
       onTap: () {
         if (_selecting) {
