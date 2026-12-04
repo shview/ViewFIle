@@ -1,16 +1,18 @@
 # ViewFile 新功能使用指南
 
-适用于 Windows 1.4.0 和 Android 1.1.0。Windows 解压后运行 `ViewFile.exe`。连接手机前，在电脑上安装 Android Platform Tools，在手机上完成 ViewFile 的文件权限授权与索引，再通过 USB 连接并在手机上授权调试。已有的本机快照也可从「快照对比」离线打开。[Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)
+适用于 Windows 1.5.0 和 Android 1.1.1。Windows 解压后运行 `ViewFile.exe`。连接手机前，在电脑上安装 Android Platform Tools，在手机上完成 ViewFile 的文件权限授权与索引，再通过 USB 连接并在手机上授权调试。已有的本机快照也可从「快照对比」离线打开。[Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)
 
 ## Windows 文件搜索
 
 | 操作 | 作用 | 用法 |
 | --- | --- | --- |
+| 目录树浏览 | 不输入关键词时逐层查看目录 | 点文件夹前的箭头展开，或选中后按 `→` 展开、`←` 折叠。文件夹一行显示递归大小，右侧短条是它占父目录的比例。单击选中，再点一次进入文件夹。 |
 | 路径直达 | 快速打开已知目录，便于从日志或聊天记录复制路径 | 按 `Ctrl+L` 或 `Alt+D`，输入 Android 绝对路径，例如 `/storage/emulated/0/Download`，然后按 `Enter`。 |
 | 目录历史 | 在刚浏览过的目录之间来回切换 | 点击路径栏旁的前进、后退按钮，或按 `Alt+←`、`Alt+→`。按 `Alt+↑` 返回上一级。 |
 | 固定目录 | 随时回到高频目录 | 打开目录，在「固定目录」菜单选择「固定当前目录」。此后从左侧固定目录或该菜单进入。再次选择「取消固定当前目录」可移除。 |
+| 详情窗格 | 查看所选条目的完整信息 | 点击工具栏的「详情窗格」按钮，打开或收起右侧面板。 |
 | 结果菜单 | 从命中的文件快速进入下一步 | 右键结果，或选中后按 `Shift+F10`。可打开所在目录、复制路径、分析空间或缩小搜索范围。`Ctrl+Enter` 打开所在目录，`Ctrl+Shift+C` 复制路径。 |
-| 快捷操作 | 用一个入口切换工作区或执行常用动作 | 按 `Ctrl+K`，也可点击顶部「快捷操作」。输入“快照”“刷新”或“深色”等关键词，用 `↑`、`↓` 选择，按 `Enter` 执行。 |
+| 快捷操作 | 用一个入口切换工作区或执行常用动作 | 按 `Ctrl+K`，也可点击左侧栏的「快捷操作」。输入“快照”“刷新”或“深色”等关键词，用 `↑`、`↓` 选择，按 `Enter` 执行。 |
 
 路径导航使用当前手机索引或已打开的快照。固定目录按手机保存，同一台手机的快照可使用相同的固定项。目录历史用于当前 Windows 运行会话。
 
@@ -36,6 +38,6 @@
 
 ## 交互参考
 
-侧栏、工作区和结果详情的第一版参考了 Alpha 和 WeChatDataAnalysis。Windows 1.4 的紧凑侧栏和统一页头参考 Linear，数据表的对齐和分隔参考 Vercel Geist。[Alpha](https://github.com/xunchahaha/alpha-releases) · [WeChatDataAnalysis](https://github.com/LifeArchiveProject/WeChatDataAnalysis) · [Linear 工作区](https://linear.app/changelog/2026-03-12-ui-refresh) · [Vercel Geist 表格](https://vercel.com/geist/table)
+侧栏、工作区和结果详情的第一版参考了 Alpha 和 WeChatDataAnalysis。Windows 1.4 的紧凑侧栏和统一页头参考 Linear，数据表的对齐和分隔参考 Vercel Geist；Windows 1.5 在此基础上统一了中性灰配色、Inter 与 Noto Sans SC 字体、发丝线分隔和目录树浏览。[Alpha](https://github.com/xunchahaha/alpha-releases) · [WeChatDataAnalysis](https://github.com/LifeArchiveProject/WeChatDataAnalysis) · [Linear 工作区](https://linear.app/changelog/2026-03-12-ui-refresh) · [Vercel Geist 表格](https://vercel.com/geist/table)
 
 路径快捷键、固定目录、搜索结果操作、快捷面板和 CSV 导出参考了这些项目的公开说明。[Windows 资源管理器快捷键](https://support.microsoft.com/en-gb/accessibility/windows/keyboard-shortcuts-in-windows) · [Files 侧栏](https://files.community/docs/features/sidebar) · [Everything 快捷键](https://www.voidtools.com/support/everything/keyboard_shortcuts/) · [VS Code 命令面板](https://code.visualstudio.com/docs/editing/getting-started/userinterface#_command-palette) · [WizTree 使用指南](https://www.diskanalyzer.com/guide)
