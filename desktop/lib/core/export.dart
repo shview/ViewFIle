@@ -69,7 +69,11 @@ Future<int> _writeCsv<T extends Object>(
     '${target.parent.path}${Platform.pathSeparator}'
     '.viewfile-${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32)}.tmp',
   );
-  await temporary.create(exclusive: true);
+  try {
+    await temporary.create(exclusive: true);
+  } on FileSystemException {
+    throw StateError(_csvTargetBlocked);
+  }
 
   final replies = ReceivePort();
   final incoming = StreamIterator<Object?>(replies);
@@ -110,7 +114,13 @@ Future<int> _writeCsv<T extends Object>(
         _checkCsvCancellation(isCancelled);
         await _verifyCsvDestination(target);
         _checkCsvCancellation(isCancelled);
-        await temporary.rename(target.path);
+        try {
+          await temporary.rename(target.path);
+        } on FileSystemException {
+          // Typically open in another program. A rename replaces the old
+          // file in one step or not at all, so that file is untouched.
+          throw StateError(_csvTargetBlocked);
+        }
         return total;
       } else {
         throw StateError('CSV 导出返回了未知状态。');
@@ -121,15 +131,21 @@ Future<int> _writeCsv<T extends Object>(
     isolate?.kill(priority: Isolate.immediate);
     await incoming.cancel();
     replies.close();
+    // The partial file never takes the target's place.
     if (await temporary.exists()) await temporary.delete();
   }
 }
+
+/// Said when the target cannot be written, for example while Excel has it
+/// open.
+const _csvTargetBlocked = '目标文件被占用或无法写入。';
 
 Future<Object?> _csvMessage(StreamIterator<Object?> incoming) async {
   if (!await incoming.moveNext()) throw StateError('CSV 导出意外中断。');
   final message = incoming.current;
   return switch (message) {
     'cancelled' => throw const DesktopCsvExportCancelled(),
+    'writeError' => throw StateError(_csvTargetBlocked),
     ('formatError', String detail) => throw FormatException(detail),
     ('error', String detail) => throw StateError(detail),
     [final error, _] => throw StateError('CSV 导出失败。$error'),
@@ -219,6 +235,8 @@ class _DesktopCsvWorker {
       reply.send('cancelled');
     } on FormatException catch (error) {
       reply.send(('formatError', error.message));
+    } on FileSystemException {
+      reply.send('writeError');
     } catch (error) {
       reply.send(('error', error.toString()));
     } finally {

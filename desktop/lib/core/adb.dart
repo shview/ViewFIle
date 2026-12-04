@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -46,10 +47,56 @@ String _localJoin(String a, String b) {
   return a.endsWith(sep) ? '$a$b' : '$a$sep$b';
 }
 
+/// A download or upload in progress, so that closing the window can cut it
+/// short and wait until its temporary files are gone.
+class _Transfer {
+  bool cancelled = false;
+  final settled = Completer<void>();
+}
+
 class DesktopAdb {
   DesktopAdb({String? executable}) : executable = executable ?? _findAdb();
   final String executable;
   static const _shared = '/storage/emulated/0';
+
+  // Every adb client this process started, and the ones moving file content.
+  static final _processes = <Process>{};
+  static final _transferProcesses = <Process>{};
+  static final _transfers = <_Transfer>{};
+
+  /// Cuts short the transfers that are still running and returns once each
+  /// has removed its temporary files. The caller bounds the wait.
+  static Future<void> cancelTransfers() async {
+    final pending = _transfers.toList(growable: false);
+    for (final transfer in pending) {
+      transfer.cancelled = true;
+    }
+    for (final process in _transferProcesses.toList(growable: false)) {
+      process.kill();
+    }
+    await Future.wait([
+      for (final transfer in pending) transfer.settled.future,
+    ]);
+  }
+
+  /// Ends the adb clients that are still running, such as one waiting on an
+  /// adb server that no longer answers.
+  static void terminateAll() {
+    for (final process in _processes.toList(growable: false)) {
+      process.kill();
+    }
+  }
+
+  /// Time allowed for one transfer: the former ten minutes, plus a second per
+  /// megabyte so that a multi-gigabyte job is not cut off. The ceiling keeps
+  /// an adb that has stopped responding from holding a transfer forever.
+  static Duration transferTimeout(int bytes) {
+    final scaled =
+        const Duration(minutes: 10) + Duration(seconds: bytes ~/ 1024 ~/ 1024);
+    return scaled < _transferCeiling ? scaled : _transferCeiling;
+  }
+
+  static const _transferCeiling = Duration(hours: 12);
 
   static String _findAdb() {
     final env = Platform.environment;
@@ -89,36 +136,50 @@ class DesktopAdb {
     ];
     final Process process;
     try {
-      process = await Process.start(executable, command, runInShell: false);
+      process = await startProcess(executable, command);
     } on ProcessException catch (error) {
       throw StateError('ADB 无法启动。请安装 Platform Tools 或选择 adb.exe。\n$error');
     }
-    final out = process.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .join();
-    final err = process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .join();
-    final code = await process.exitCode.timeout(
-      timeout,
-      onTimeout: () {
-        process.kill();
-        throw StateError('ADB 响应超时。');
-      },
-    );
-    final result = await out;
-    final errors = await err;
-    if (code != 0) {
-      throw StateError(
-        errors.trim().isNotEmpty
-            ? errors.trim()
-            : result.trim().isNotEmpty
-            ? result.trim()
-            : 'ADB 退出代码 $code。',
+    _processes.add(process);
+    if (_isTransfer(args)) _transferProcesses.add(process);
+    try {
+      final out = process.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+      final err = process.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+      final code = await process.exitCode.timeout(
+        timeout,
+        onTimeout: () {
+          process.kill();
+          throw StateError('ADB 响应超时。');
+        },
       );
+      final result = await out;
+      final errors = await err;
+      if (code != 0) {
+        throw StateError(
+          errors.trim().isNotEmpty
+              ? errors.trim()
+              : result.trim().isNotEmpty
+              ? result.trim()
+              : 'ADB 退出代码 $code。',
+        );
+      }
+      return result;
+    } finally {
+      _processes.remove(process);
+      _transferProcesses.remove(process);
     }
-    return result;
   }
+
+  /// Starts one adb client. Tests substitute a controllable stand-in.
+  Future<Process> startProcess(String executable, List<String> command) =>
+      Process.start(executable, command, runInShell: false);
+
+  static bool _isTransfer(List<String> args) =>
+      args.first == 'pull' || args.first == 'push';
 
   Future<List<DesktopDevice>> devices() async {
     final result = await run([
@@ -228,11 +289,15 @@ class DesktopAdb {
   static String _noExisting(String target) =>
       '[ ! -e $target ] && [ ! -L $target ]';
 
+  /// Downloads [path] into [localDirectory] under a temporary name first, so
+  /// that an interrupted transfer never leaves a partial file behind.
+  /// [bytes] is the expected size; it sets the time allowed.
   Future<void> pull(
     DesktopDevice device,
     String path,
     String localDirectory, {
     required bool directory,
+    int bytes = 0,
   }) async {
     final remote = _sharedPath(path);
     final name = _name(remote);
@@ -250,12 +315,18 @@ class DesktopAdb {
       throw StateError('电脑上已有同名文件或目录。');
     }
     final staging = _localJoin(localDirectory, '.viewfile-${_randomToken(16)}');
+    final transfer = _Transfer();
+    _transfers.add(transfer);
     try {
+      // Nothing starts once closing the window has cut the transfer short.
+      if (transfer.cancelled) throw StateError('传输已取消。');
       await run(
         ['pull', remote, staging],
         device: device,
-        timeout: const Duration(minutes: 10),
+        timeout: transferTimeout(bytes),
       );
+      // A download cut short by closing the window never reaches its name.
+      if (transfer.cancelled) throw StateError('传输已取消。');
       if (directory) {
         if (await FileSystemEntity.type(destination, followLinks: false) !=
             FileSystemEntityType.notFound) {
@@ -263,24 +334,41 @@ class DesktopAdb {
         }
         await Directory(staging).rename(destination);
       } else {
-        final file = await File(destination).create(exclusive: true);
+        // create(exclusive) claims the final name without touching a file
+        // that appeared meanwhile; the copy below fills it.
+        await File(destination).create(exclusive: true);
+        final file = await File(destination).open(mode: FileMode.writeOnly);
+        var complete = false;
         try {
-          await File(staging).openRead().pipe(file.openWrite());
-        } catch (_) {
-          await file.delete();
-          rethrow;
+          await for (final chunk in File(staging).openRead()) {
+            if (transfer.cancelled) throw StateError('传输已取消。');
+            await file.writeFrom(chunk);
+          }
+          await file.flush();
+          complete = true;
+        } finally {
+          await file.close();
+          // A cut-off copy leaves a half-written file under the final name.
+          if (!complete) await File(destination).delete();
         }
       }
     } finally {
-      final type = await FileSystemEntity.type(staging, followLinks: false);
-      if (type == FileSystemEntityType.directory) {
-        await Directory(staging).delete(recursive: true);
-      } else if (type == FileSystemEntityType.file) {
-        await File(staging).delete();
+      try {
+        final type = await FileSystemEntity.type(staging, followLinks: false);
+        if (type == FileSystemEntityType.directory) {
+          await Directory(staging).delete(recursive: true);
+        } else if (type == FileSystemEntityType.file) {
+          await File(staging).delete();
+        }
+      } finally {
+        _transfers.remove(transfer);
+        transfer.settled.complete();
       }
     }
   }
 
+  /// Uploads [localFile] into [remoteFolder] under a temporary name on the
+  /// phone first, so that an interrupted transfer never replaces a file.
   Future<void> push(
     DesktopDevice device,
     String localFile,
@@ -291,22 +379,31 @@ class DesktopAdb {
     final destination = _quote(_sharedPath('$folder/$name'));
     final staging = '$folder/.viewfile-${_randomToken(16)}';
     final remote = _quote(staging);
+    final bytes = await File(localFile).length();
+    final transfer = _Transfer();
+    _transfers.add(transfer);
     try {
       await run([
         'shell',
         "${_noExisting(destination)} || { echo '目标已存在。' >&2; exit 17; }",
       ], device: device);
+      if (transfer.cancelled) throw StateError('传输已取消。');
       await run(
         ['push', localFile, staging],
         device: device,
-        timeout: const Duration(minutes: 10),
+        timeout: transferTimeout(bytes),
       );
+      // An upload cut short by closing the window never reaches its name.
+      if (transfer.cancelled) throw StateError('传输已取消。');
       await _move(device, staging, '$folder/$name');
     } finally {
       try {
         await run(['shell', 'rm -f $remote'], device: device);
       } catch (_) {
         // The device may disconnect during an upload.
+      } finally {
+        _transfers.remove(transfer);
+        transfer.settled.complete();
       }
     }
   }

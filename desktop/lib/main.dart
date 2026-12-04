@@ -131,6 +131,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
   Future<void>? _attachment;
   Future<void>? _shutdownWork;
   bool _closing = false;
+  bool _disconnecting = false;
   Timer? _discoveryTimer;
   Future<void>? _discovery;
   bool _discoveryRequested = false;
@@ -244,8 +245,39 @@ class _DesktopHomeState extends State<_DesktopHome> {
       );
       if (leave != true) return AppExitResponse.cancel;
     }
-    await _shutDown();
+    // An adb that no longer answers must not keep the window open until its
+    // timeout runs out: say what is happening, wait briefly, then let go.
+    if (mounted) {
+      setState(() {
+        _disconnecting = true;
+        _online = false;
+        _detail = null;
+        _health = '正在断开连接…';
+      });
+    }
+    try {
+      await _within(
+        Future.wait([_shutDown(), WidgetsBinding.instance.endOfFrame]),
+        _shutdownGrace,
+      );
+    } catch (error) {
+      debugPrint('ViewFile shutdown cleanup failed: $error');
+    }
+    DesktopAdb.terminateAll();
     return AppExitResponse.exit;
+  }
+
+  static const _shutdownGrace = Duration(seconds: 2);
+
+  /// Waits for [work], but no longer than [limit].
+  static Future<void> _within(Future<void> work, Duration limit) async {
+    final expired = Completer<void>();
+    final timer = Timer(limit, expired.complete);
+    try {
+      await Future.any([work, expired.future]);
+    } finally {
+      timer.cancel();
+    }
   }
 
   Future<void> _shutDown() {
@@ -260,6 +292,8 @@ class _DesktopHomeState extends State<_DesktopHome> {
       await Future.wait<void>([
         closing.catchError((Object _) {}),
         if (pending != null) pending.catchError((Object _) {}),
+        // A transfer cut short removes its own temporary files.
+        DesktopAdb.cancelTransfers(),
         _stopDesktopControl(),
       ]);
     }();
@@ -609,6 +643,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
           _liveIndex = data;
           _seenContentRevision = data.contentRevision;
           _lastUpdate = DateTime.now();
+          _releaseFallback();
           if (replace && _snapshot == null) {
             _resetFolders();
           } else if (_snapshot == null) {
@@ -782,6 +817,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
       if (!mounted) return;
       setState(() {
         _snapshot = data;
+        _releaseFallback();
         _workspace = 0;
         _detail = null;
         _resetFolders();
@@ -791,6 +827,15 @@ class _DesktopHomeState extends State<_DesktopHome> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  /// The startup fallback gives way to a live index or an opened snapshot, and
+  /// nothing displays it after that: drop its tree and stop its search worker.
+  void _releaseFallback() {
+    final fallback = _cachedFallback;
+    if (fallback == null) return;
+    _cachedFallback = null;
+    fallback.index.disposeSearch();
   }
 
   Future<void> _importSnapshot() async {
@@ -1463,7 +1508,9 @@ class _DesktopHomeState extends State<_DesktopHome> {
     DesktopSnapshot? snapshot,
     DesktopIndex? index,
   ) {
-    final status = snapshot != null
+    final status = _disconnecting
+        ? '正在断开连接…'
+        : snapshot != null
         ? '离线快照'
         : _online
         ? '实时索引'

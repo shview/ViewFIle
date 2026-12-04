@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:isolate';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -62,6 +64,10 @@ typedef _TreeRow = ({
   int? total,
   double share,
 });
+
+/// What an isolate needs to sort the children of one folder: the rows, the
+/// sort column and direction, and the sizes of the folders among them.
+typedef _TreeSort = (List<DesktopEntry>, String, bool?, Map<int, int>);
 
 class FileWorkspaceState extends State<FileWorkspace> {
   static const _detailsDockWidth = 795.0;
@@ -142,6 +148,15 @@ class FileWorkspaceState extends State<FileWorkspace> {
   int _viewTotal = 0;
   Timer? _totalsTimer;
 
+  // Row order of each large folder from its latest sort off the UI isolate.
+  // An order applies to the generation of inputs it was computed for; an
+  // older one only stands in until the new sort arrives.
+  final _treeOrders = <int, ({int generation, List<int> order})>{};
+  final _treeSorting = <int, int>{};
+  var _treeGeneration = 0;
+  var _sorting = 0;
+  static const _isolatedSort = 8000;
+
   DesktopIndex get _index => widget.index;
   Object get _navigationScope => switch (widget.source) {
     (final String serial, _) => ('device', serial),
@@ -180,6 +195,9 @@ class FileWorkspaceState extends State<FileWorkspace> {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.index, widget.index)) {
       oldWidget.index.disposeSearch();
+      _treeOrders.clear();
+      _treeSorting.clear();
+      _treeGeneration++;
     }
     if (!identical(oldWidget.store, widget.store)) {
       _locationStore = DesktopLocationStore(widget.store.settingsDirectory);
@@ -222,6 +240,8 @@ class FileWorkspaceState extends State<FileWorkspace> {
     } else if (oldWidget.revision != widget.revision || !oldWidget.enabled) {
       _selected.removeWhere((id) => !_index.entries.containsKey(id));
       if (_tree != null) {
+        // Names, sizes and times may all have moved.
+        _treeGeneration++;
         _tree = _treeRows();
       } else {
         _results.removeWhere((row) => !_index.entries.containsKey(row.id));
@@ -245,6 +265,9 @@ class FileWorkspaceState extends State<FileWorkspace> {
 
   @override
   void dispose() {
+    // The search worker belongs to the index last shown here, as in
+    // didUpdateWidget; nothing else displays that index afterwards.
+    widget.index.disposeSearch();
     _debounce?.cancel();
     _revisionRefresh?.cancel();
     _totalsTimer?.cancel();
@@ -484,6 +507,8 @@ class FileWorkspaceState extends State<FileWorkspace> {
     _revisionRefresh?.cancel();
     _revisionPending = false;
     final request = ++_request;
+    // The sort setting or the filters may have changed.
+    _treeGeneration++;
     final terms = _query.text.trim();
     final minimum = _minimum;
     final maximum = _maximum;
@@ -625,11 +650,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
     final open = _expanded[widget.folder] ?? const <int>{};
     _results.clear();
     void visit(int folder, int depth, int parentTotal) {
-      final children = [
-        for (final entry in _index.childrenOf(folder))
-          if (_showHidden || !entry.name.startsWith('.')) entry,
-      ]..sort(_treeCompare);
-      for (final entry in children) {
+      for (final entry in _treeChildren(folder)) {
         final total = entry.isDirectory ? _totals[entry.id]?.total : null;
         final bytes = entry.isDirectory ? (total ?? 0) : entry.size;
         tree.add((
@@ -651,17 +672,118 @@ class FileWorkspaceState extends State<FileWorkspace> {
     return tree;
   }
 
+  /// Children of [folder] in display order, hidden entries left out unless
+  /// asked for. A large folder is sorted off the UI isolate by
+  /// [_sortTreeLater]; until that returns, its previous order stands, with
+  /// entries it does not know after them in index order.
+  List<DesktopEntry> _treeChildren(int folder) {
+    final children = [
+      for (final entry in _index.childrenOf(folder))
+        if (_showHidden || !entry.name.startsWith('.')) entry,
+    ];
+    if (children.length < _isolatedSort) return children..sort(_treeCompare);
+    final sorted = _treeOrders[folder];
+    if (sorted == null || sorted.generation != _treeGeneration) {
+      unawaited(_sortTreeLater(folder, children));
+      // First look: rows are not shown in an order that is about to change.
+      if (sorted == null) return const [];
+    }
+    final seen = <int>{};
+    return [
+      for (final id in sorted.order)
+        if (_index.entries[id] case final entry?)
+          if (entry.parentId == folder &&
+              seen.add(id) &&
+              (_showHidden || !entry.name.startsWith('.')))
+            entry,
+      for (final entry in children)
+        if (seen.add(entry.id)) entry,
+    ];
+  }
+
+  /// Sorts a large folder away from the UI isolate. The result is dropped if
+  /// the sort setting, the index or its revision moved on meanwhile, so a
+  /// newer sort always wins.
+  Future<void> _sortTreeLater(int folder, List<DesktopEntry> rows) async {
+    final generation = _treeGeneration;
+    if (_treeSorting[folder] == generation) return;
+    _treeSorting[folder] = generation;
+    final sort = _sort;
+    final descending = _descending;
+    final job = (
+      rows,
+      sort,
+      descending,
+      sort == 'size'
+          ? {
+              for (final row in rows)
+                if (row.isDirectory) row.id: _totals[row.id]?.total ?? 0,
+            }
+          : const <int, int>{},
+    );
+    // _treeRows runs inside build and setState callbacks.
+    Future.microtask(() {
+      if (mounted) setState(() => _sorting++);
+    });
+    try {
+      final order = await _sortedIds(job);
+      if (!mounted || generation != _treeGeneration || _tree == null) return;
+      _treeOrders[folder] = (generation: generation, order: order);
+      setState(() {
+        _tree = _treeRows();
+        _total = _results.length;
+      });
+    } finally {
+      if (_treeSorting[folder] == generation) _treeSorting.remove(folder);
+      if (mounted) setState(() => _sorting--);
+    }
+  }
+
+  static Future<List<int>> _sortedIds(_TreeSort job) async {
+    try {
+      return await Isolate.run(() => _sortTreeRows(job));
+    } catch (_) {
+      // Without an isolate the sort still has to be made.
+      return _sortTreeRows(job);
+    }
+  }
+
+  /// The order of [_treeCompare] for an isolate: the children and the folder
+  /// sizes travel there, and only the resulting order comes back.
+  static List<int> _sortTreeRows(_TreeSort job) {
+    final (rows, sort, descending, totals) = job;
+    rows.sort(
+      (a, b) => _treeOrder(
+        sort,
+        descending,
+        (entry) => entry.isDirectory ? totals[entry.id] ?? 0 : entry.size,
+        a,
+        b,
+      ),
+    );
+    return [for (final row in rows) row.id];
+  }
+
   /// Folders first, then the chosen column, like the search worker's listing.
-  int _treeCompare(DesktopEntry a, DesktopEntry b) {
+  int _treeCompare(DesktopEntry a, DesktopEntry b) =>
+      _treeOrder(_sort, _descending, _treeBytes, a, b);
+
+  static int _treeOrder(
+    String sort,
+    bool? descending,
+    int Function(DesktopEntry) bytes,
+    DesktopEntry a,
+    DesktopEntry b,
+  ) {
     if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
-    final descending = _descending ?? (_sort == 'size' || _sort == 'time');
-    final value = switch (_sort) {
+    final desc = descending ?? (sort == 'size' || sort == 'time');
+    final value = switch (sort) {
       'time' => a.mtimeMs.compareTo(b.mtimeMs),
-      'size' => _treeBytes(a).compareTo(_treeBytes(b)),
+      'size' => bytes(a).compareTo(bytes(b)),
       _ => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
     };
-    if (value != 0) return descending ? -value : value;
-    return descending ? b.id.compareTo(a.id) : a.id.compareTo(b.id);
+    if (value != 0) return desc ? -value : value;
+    return desc ? b.id.compareTo(a.id) : a.id.compareTo(b.id);
   }
 
   int _treeBytes(DesktopEntry entry) =>
@@ -695,6 +817,8 @@ class FileWorkspaceState extends State<FileWorkspace> {
       }
       if (!mounted || request != _request || !identical(index, _index)) return;
       setState(() {
+        // Sizes decide the order of a size-sorted tree.
+        if (_sort == 'size' && !mapEquals(_totals, totals)) _treeGeneration++;
         _totals = totals;
         _viewTotal = viewTotal;
         if (_tree != null) {
@@ -1128,7 +1252,12 @@ class FileWorkspaceState extends State<FileWorkspace> {
     if (chosen.isEmpty || source == null) return;
     final entries = [
       for (final entry in chosen)
-        (path: _index.pathOf(entry.id), directory: entry.isDirectory),
+        (
+          path: _index.pathOf(entry.id),
+          directory: entry.isDirectory,
+          id: entry.id,
+          bytes: entry.size,
+        ),
     ];
     final local = await getDirectoryPath(confirmButtonText: '保存到此目录');
     if (!mounted || local == null) return;
@@ -1136,11 +1265,22 @@ class FileWorkspaceState extends State<FileWorkspace> {
       source,
       (device) async {
         for (final entry in entries) {
+          var bytes = entry.bytes;
+          if (entry.directory) {
+            // A folder is allowed time for its recursive size.
+            try {
+              bytes = (await widget.index.space(entry.id)).total;
+            } on StateError {
+              // Removed from the index meanwhile, or the index moved on;
+              // adb then reports the former and the default time applies.
+            }
+          }
           await widget.adb.pull(
             device,
             entry.path,
             local,
             directory: entry.directory,
+            bytes: bytes,
           );
         }
       },
@@ -1966,7 +2106,9 @@ class FileWorkspaceState extends State<FileWorkspace> {
 
   /// Query field plus the result count, filter toggle, syntax help and bookmarks.
   Widget _searchRow(WorkspaceColors c, List<DesktopEntry> chosen) {
-    final count = _loading && _results.isEmpty
+    final count = _results.isEmpty && _sorting > 0
+        ? '正在排序…'
+        : _loading && _results.isEmpty
         ? '搜索中…'
         : chosen.isEmpty
         ? '${countLabel(_total)} 项'
@@ -2301,7 +2443,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
                 ),
                 SizedBox(
                   height: 2,
-                  child: _loading || _working
+                  child: _loading || _working || _sorting > 0
                       ? const LinearProgressIndicator(minHeight: 2)
                       : ColoredBox(color: c.line),
                 ),
@@ -2313,7 +2455,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
                           title: '无法读取结果',
                           detail: _error,
                         )
-                      : _results.isEmpty && !_loading
+                      : _results.isEmpty && !_loading && _sorting == 0
                       ? (_tree != null
                             ? const BlankState(
                                 compact: true,

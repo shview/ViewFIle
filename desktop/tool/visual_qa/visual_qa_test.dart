@@ -446,5 +446,8 @@ void main() {
     await _shoot(tester, 'nodata-light');
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
+    // Shadows were switched back on above; the binding checks this variable
+    // before it runs the tearDown callbacks, so put its value back here.
+    debugDisableShadows = true;
   });
 }
