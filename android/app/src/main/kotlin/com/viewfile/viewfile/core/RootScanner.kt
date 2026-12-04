@@ -91,6 +91,10 @@ class RootScanner(private val nativeScanner: String? = null) {
                 error("root scan $raw failed: $detail")
             }
             parser.finish()
+            if (parser.skippedRecords > 0) {
+                Log.w(TAG, "root scan $display skipped ${parser.skippedRecords} entries" +
+                    " whose names are not valid UTF-8")
+            }
             check(foundRoot) { "root scan did not list area $raw" }
             val elapsedMs = System.currentTimeMillis() - areaStart
             Log.i(TAG, "scan[$display] done: $areaFiles files, $areaDirs dirs in ${elapsedMs}ms" +
@@ -163,12 +167,25 @@ internal fun rootScanCommand(
         }
         "-path ${shq(literal)}"
     }.let { if (it.isEmpty()) "" else "\\( $it \\) -prune -o " }
-    val emit = "printf 'B%s\\n' \"\$#\" && printf '%s\\0' \"\$@\" && " +
-            "exec /system/bin/stat -c '%F|%s|%Y' \"\$@\""
+    val emit = rootBatchStatScript()
     return "set -o pipefail || exit 1; " +
             "/system/bin/find ${shq(area.raw)}$depth $prune$types -print0 | " +
             "/system/bin/xargs -0 -r -n ${RootBinaryRecordParser.MAX_BATCH} " +
             "/system/bin/sh -c ${shq(emit)} viewfile-stat"
+}
+
+/**
+ * xargs 对每一批路径执行的脚本：先报数、报路径，再给出每个路径的元数据。
+ * 先整批 stat；有条目在 find 和 stat 之间消失时 stat 会失败，这时逐个来。
+ * 已经不在的记为 [RootBinaryRecordParser.GONE]，还在却读不到的才让整批失败。
+ */
+internal fun rootBatchStatScript(): String {
+    val stat = "/system/bin/stat -c '%F|%s|%Y'"
+    return "printf 'B%s\\n' \"\$#\" && printf '%s\\0' \"\$@\" && " +
+            "{ out=\$($stat \"\$@\" 2>&1) && printf '%s\\n' \"\$out\"; } || " +
+            "for f do out=\$($stat \"\$f\" 2>&1); if [ \$? -eq 0 ]; then printf '%s\\n' \"\$out\"; " +
+            "elif [ -e \"\$f\" ] || [ -L \"\$f\" ]; then printf '%s\\n' \"\$out\" >&2; exit 1; " +
+            "else printf '${RootBinaryRecordParser.GONE}|0|0\\n'; fi; done"
 }
 
 internal fun privilegedRootPresent(area: Area): Boolean? {

@@ -32,19 +32,23 @@ object Db {
         MAIN
     }
 
-    fun openActiveOrBootstrap(context: Context): SQLiteDatabase {
-        val name = activeName(context)
-        return try {
-            openDb(context, name)
-        } catch (t: android.database.sqlite.SQLiteException) {
-            Log.w(TAG, "active cache is unreadable, rebuild required", t)
-            context.deleteDatabase(MAIN)
-            openDb(context, MAIN)
-        } catch (t: IllegalStateException) {
-            Log.w(TAG, "active cache has invalid schema, rebuild required", t)
-            context.deleteDatabase(MAIN)
-            openDb(context, MAIN)
-        }
+    fun openActiveOrBootstrap(context: Context): SQLiteDatabase = try {
+        openDb(context, activeName(context))
+    } catch (t: android.database.sqlite.SQLiteException) {
+        Log.w(TAG, "active cache is unreadable, rebuild required", t)
+        discardUnreadable(context)
+    } catch (t: IllegalStateException) {
+        Log.w(TAG, "active cache has invalid schema, rebuild required", t)
+        discardUnreadable(context)
+    }
+
+    /**
+     * 删掉的必须是打不开的那个文件。指针指向的代次损坏时，只删兜底库没有用：
+     * 指针下一次仍选中坏文件，每次启动都重复失败，还会顺手清空上一轮写进兜底库的东西。
+     */
+    private fun discardUnreadable(context: Context): SQLiteDatabase {
+        context.deleteDatabase(activeName(context))
+        return openDb(context, MAIN)
     }
 
     fun newBuildName(): String = "index-v4-" + java.util.UUID.randomUUID() + ".db"

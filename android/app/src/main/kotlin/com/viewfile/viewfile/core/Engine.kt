@@ -26,6 +26,9 @@ object Engine {
     @Volatile var state = State.IDLE
         private set
     @Volatile var lastScan: Result? = null
+
+    /** 最近一次全量扫描里列不出内容的目录数；这些目录不在索引里。 */
+    @Volatile var lastScanUnreadableDirs = 0
         private set
     @Volatile var lastScanAt = 0L
         private set
@@ -263,6 +266,7 @@ object Engine {
         "lastScanEntries" to lastScan?.let { it.files + it.dirs },
         "lastScanMs" to lastScan?.elapsedMs,
         "lastScanAt" to lastScanAt,
+        "unreadableDirs" to lastScanUnreadableDirs,
         "loadMs" to loadMs,
         "root" to rootGranted,
         "shizuku" to ShizukuShell.getAvailable(),
@@ -381,6 +385,7 @@ object Engine {
                 builder.begin()
                 var files = 0
                 var dirs = 0
+                var unreadable = 0
                 val tier = PrivShell.tier()
                 val areas = if (rootIndex) scope.restrictPrivilegedAreas(rootAreas(deepData, tier)) else emptyList()
                 val fuseRoots = scope.sharedRoots.toMutableList()
@@ -394,6 +399,7 @@ object Engine {
                     }
                     files += count.files
                     dirs += count.dirs
+                    unreadable += count.unreadable
                     logScanDone(root, count.files, count.dirs, System.currentTimeMillis() - start)
                 }
                 if (areas.isNotEmpty()) {
@@ -434,6 +440,10 @@ object Engine {
                 val result = Result(built.files, built.dirs,
                     System.currentTimeMillis() - t0, areas.isNotEmpty())
                 lastScan = result
+                lastScanUnreadableDirs = unreadable
+                if (unreadable > 0) {
+                    Log.w("ViewFile/Scan", "$unreadable directories could not be listed and are missing from the index")
+                }
                 lastScanAt = System.currentTimeMillis()
                 state = State.READY
                 lastScanFailureRetainedOldIndex = false

@@ -192,7 +192,8 @@ object FileOps {
         }
         if (PrivShell.tier() == PrivShell.Tier.ROOT) {
             val raw = RootScanner.toRaw(path)
-            val res = PrivShell.run("head -c $bytes ${shq(raw)} 2>/dev/null | md5sum")
+            // pipefail：head 读不到文件时 md5sum 仍会给出"空输入"的摘要，不能当成成功。
+            val res = PrivShell.run("set -o pipefail; head -c $bytes ${shq(raw)} 2>/dev/null | md5sum")
             if (res.ok) {
                 val h = res.out.trim().split(Regex("\\s+")).firstOrNull()
                 if (h != null) {
@@ -482,7 +483,11 @@ object FileOps {
 
     private fun removeRows(db: SQLiteDatabase, path: String) {
         val id = rowId(db, path) ?: return
-        val isDir = Engine.index.containsDir(path)
+        // 以数据库里的这一行为准。目录刚被改名或移动、索引还没重新载入时，内存里的目录表
+        // 仍是旧路径，按它判断会只删掉目录那一行，子项成了没有父目录的孤儿行。
+        val isDir = db.rawQuery("SELECT type FROM entry WHERE id=?", arrayOf(id.toString())).use {
+            it.moveToFirst() && it.getInt(0) == 1
+        }
         if (isDir) {
             Db.deleteSubtree(db, id)
             Engine.index.pruneDirMaps(path)

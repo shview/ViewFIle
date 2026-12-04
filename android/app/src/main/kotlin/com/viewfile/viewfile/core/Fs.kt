@@ -41,10 +41,14 @@ object Fs {
 
     private fun rootListing(displayPath: String, tier: PrivShell.Tier): Map<String, Any?> {
         val raw = if (tier == PrivShell.Tier.ROOT) RootScanner.toRaw(displayPath) else displayPath
+        val find = "find ${shq(raw)} -mindepth 1 -maxdepth 1 -print0"
         // -r：空目录时 xargs 不执行 stat（否则报 rc=123）
-        val res = PrivShell.run(
-            "find ${shq(raw)} -mindepth 1 -maxdepth 1 -print0 | xargs -0 -r stat -c '%n|%F|%s|%Y' 2>/dev/null"
-        )
+        var res = PrivShell.run("$find | xargs -0 -r stat -c '%n|%F|%s|%Y' 2>/dev/null")
+        if (!res.ok) {
+            // 整批失败多半是有条目在 find 和 stat 之间消失了。逐个确认：已经不在的直接略过，
+            // 还在却读不到的才算读取失败。
+            res = PrivShell.run("$find | xargs -0 -r -n 200 sh -c ${shq(privilegedListingStatScript())} viewfile-stat")
+        }
         if (!res.ok) return err("读取失败: ${res.err.take(120).ifBlank { "rc=${res.code}" }}")
         android.util.Log.i("ViewFile/Fs",
             "rootListing $displayPath tier=${PrivShell.tier()} lines=${res.out.lineSequence().count()} head=${res.out.take(160)}")
@@ -113,7 +117,8 @@ object Fs {
         if (PrivShell.needsRealRoot(raw) && tier != PrivShell.Tier.ROOT) {
             return err("该位置只有真正的 root 才能读取")
         }
-        val res = PrivShell.run("head -c $maxBytes ${shq(raw)} 2>/dev/null | base64")
+        // pipefail：head 读不到文件时 base64 仍会成功返回空内容，不能当成成功。
+        val res = PrivShell.run("set -o pipefail; head -c $maxBytes ${shq(raw)} 2>/dev/null | base64")
         if (!res.ok) return err("读取失败: rc=${res.code}")
         val b64 = res.out.filterNot { it == '\n' || it == '\r' }
         return mapOf(
@@ -128,3 +133,9 @@ object Fs {
 
     private fun err(msg: String) = mapOf("ok" to false, "error" to msg)
 }
+
+/** 目录列举整批 stat 失败后，逐个确认用的脚本（xargs 传入一批路径）。 */
+internal fun privilegedListingStatScript(): String =
+    "for f do out=\$(stat -c '%n|%F|%s|%Y' \"\$f\" 2>&1); " +
+        "[ \$? -eq 0 ] || { [ -e \"\$f\" ] || [ -L \"\$f\" ] || continue; " +
+        "printf '%s\\n' \"\$out\" >&2; exit 9; }; printf '%s\\n' \"\$out\"; done"

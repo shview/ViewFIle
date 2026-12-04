@@ -184,7 +184,9 @@ internal class SyncScanner(
             }
             failures = 0
             val (listings, missing) = collected
-            val applied = reconcile(stamp, listings, guardLargeDeletion = true)
+            // 守卫只管定点重列：一次事件触发的重列不能凭一份列举删掉大半个目录。
+            // 全量那一遍就是确认，必须应用，否则合法的大批删除会让同步永远完不成。
+            val applied = reconcile(stamp, listings, guardLargeDeletion = targets != null)
             completed = completed && applied.complete
             for (path in missing) {
                 // A successful listing of its parent is the evidence for a deletion.

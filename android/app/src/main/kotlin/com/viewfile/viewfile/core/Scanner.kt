@@ -17,7 +17,9 @@ import java.util.concurrent.atomic.AtomicLong
  * 进度按时间驱动（开局即报、其后每 400ms），UI 无需等待。
  */
 class Scanner {
-    data class Count(@Volatile var files: Int = 0, @Volatile var dirs: Int = 0)
+    /** [unreadable]：列不出内容的目录数，它们和它们的子树都不在索引里。 */
+    data class Count(@Volatile var files: Int = 0, @Volatile var dirs: Int = 0,
+        @Volatile var unreadable: Int = 0)
 
     private class Rec(path: String, parent: String, name: String, isDir: Boolean, size: Long, mtime: Long)
 
@@ -31,6 +33,7 @@ class Scanner {
         val count = Count()
         val files = AtomicInteger(0)
         val dirs = AtomicInteger(0)
+        val unreadable = AtomicInteger(0)
         val lastEmit = AtomicLong(0)
         val stack = ConcurrentLinkedDeque<File>()
         val queue = ConcurrentLinkedQueue<Array<Any?>>()
@@ -56,7 +59,12 @@ class Scanner {
                     while (true) {
                         val dir = stack.pollFirst() ?: break
                         if (dir.absolutePath in skipSubtrees) continue
-                        val children = dir.listFiles() ?: continue
+                        val children = dir.listFiles()
+                        if (children == null) {
+                            // 读不了的目录（权限、SELinux）：整个子树进不了索引，记下来好告诉用户。
+                            unreadable.incrementAndGet()
+                            continue
+                        }
                         for (f in children) {
                             if (!scope.allowsDirectory(f.path)) continue
                             try {
@@ -104,6 +112,7 @@ class Scanner {
         workers.forEach { it.join(2000) }
         count.files = files.get()
         count.dirs = dirs.get()
+        count.unreadable = unreadable.get()
         return count
     }
 

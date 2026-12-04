@@ -15,8 +15,29 @@ class RootScanCompatibilityTest {
         assertTrue(command.contains("/system/bin/find '/data/media/0/Android' -maxdepth 2"))
         assertTrue(command.contains("-print0 | /system/bin/xargs -0 -r -n 256"))
         assertTrue(command.contains("B%s\\n") && command.contains("%s\\0"))
-        assertTrue(command.contains("exec /system/bin/stat"))
+        assertTrue(command.contains(shq(rootBatchStatScript())))
         assertFalse(command.contains("2>/dev/null"))
+    }
+
+    @Test
+    fun batchStatScriptSkipsVanishedEntriesButFailsOnEntriesThatStillExist() {
+        val script = rootBatchStatScript()
+        // 消失的条目记为 gone；还在却读不到的，把 stat 的原话送到 stderr 并让整批失败。
+        assertTrue(script.contains("printf '${RootBinaryRecordParser.GONE}|0|0\\n'"))
+        assertTrue(script.contains("[ -e \"\$f\" ] || [ -L \"\$f\" ]"))
+        assertTrue(script.contains(">&2; exit 1"))
+        assertFalse(script.contains("/dev/null"))
+    }
+
+    @Test
+    fun binaryParserTreatsGoneMetadataAsAVanishedEntry() {
+        val payload = "B2\n/data/data/a\u0000/data/data/b\u0000regular file|5|50\ngone|0|0\n".encodeToByteArray()
+        val records = ArrayList<RootBinaryRecord>()
+        val parser = RootBinaryRecordParser(records::add)
+        parser.accept(payload)
+        parser.finish()
+        assertEquals(listOf("/data/data/a"), records.map { it.rawPath })
+        assertEquals(1, parser.vanishedRecords)
     }
 
     @Test
@@ -71,12 +92,35 @@ class RootScanCompatibilityTest {
     }
 
     @Test
+    fun binaryParserSkipsEntriesWhoseNamesAreNotUtf8() {
+        // 0xC3 0x28 不是合法的 UTF-8 序列。别的系统写入的文件名可能带这种字节。
+        val payload = buildList<Byte> {
+            addAll("B3\n".encodeToByteArray().toList())
+            addAll(byteArrayOf('/'.code.toByte(), 'd'.code.toByte(), '/'.code.toByte(), 'x'.code.toByte(),
+                0xC3.toByte(), 0x28.toByte(), 0).toList())
+            addAll("/data/data/ok\u0000".encodeToByteArray().toList())
+            // 它的子目录路径里带着同样的字节，会一起被跳过。
+            addAll(byteArrayOf('/'.code.toByte(), 'd'.code.toByte(), '/'.code.toByte(), 'x'.code.toByte(),
+                0xC3.toByte(), 0x28.toByte(), '/'.code.toByte(), 'c'.code.toByte(), 0).toList())
+            addAll("regular file|1|10\nregular file|2|20\nregular file|3|30\n".encodeToByteArray().toList())
+            // 解码失败不影响后面的批次。
+            addAll("B1\n/data/data/next\u0000directory|0|40\n".encodeToByteArray().toList())
+        }.toByteArray()
+        val records = ArrayList<RootBinaryRecord>()
+        val parser = RootBinaryRecordParser(records::add)
+        parser.accept(payload)
+        parser.finish()
+
+        assertEquals(listOf("/data/data/ok", "/data/data/next"), records.map { it.rawPath })
+        assertEquals(listOf(2L, 0L), records.map { it.size })
+        assertEquals(2, parser.skippedRecords)
+    }
+
+    @Test
     fun malformedBinaryProtocolFailsClosed() {
         val malformed = listOf(
             "B0\n".encodeToByteArray(),
             "B257\n".encodeToByteArray(),
-            byteArrayOf('B'.code.toByte(), '1'.code.toByte(), '\n'.code.toByte(),
-                0xC3.toByte(), 0x28.toByte(), 0.toByte()),
             "B1\n/data/data/x\u0000regular|not-a-size|1\n".encodeToByteArray(),
             "B1\n/data/data/x\u0000regular|1\n".encodeToByteArray(),
             "B1\n/data/data/x\u0000regular|1|9223372036854776\n".encodeToByteArray(),

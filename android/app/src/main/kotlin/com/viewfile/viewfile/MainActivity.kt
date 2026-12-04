@@ -77,7 +77,13 @@ class MainActivity : FlutterActivity() {
                     "requestShizuku" -> {
                         result.success(ShizukuShell.requestPermission())
                     }
-                    "stats" -> result.success(Engine.stats())
+                    "stats" -> {
+                        // Engine.stats() 可能触发 su 探测（最长 5 秒），不能在平台线程上等。
+                        Thread {
+                            val stats = Engine.stats()
+                            main.post { result.success(stats) }
+                        }.start()
+                    }
                     "ensureIndexLoaded" -> Engine.loadIndexAsync { n ->
                         main.post { result.success(n) }
                     }
@@ -199,6 +205,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "nativeDir" -> result.success(applicationInfo.nativeLibraryDir)
+                    "appVersion" -> result.success(appVersionName())
                     "searchStart" -> {
                         val q = call.argument<String>("query") ?: ""
                         val scopes = call.argument<List<String>>("scopes")
@@ -457,6 +464,13 @@ class MainActivity : FlutterActivity() {
             val name = row["newName"] as? String ?: return null
             BatchRename.Item(path, name)
         }
+    }
+
+    /** 已安装应用的 versionName（关于对话框用）；读不到返回 null，Dart 侧回退到内置版本号 */
+    private fun appVersionName(): String? = try {
+        packageManager.getPackageInfo(packageName, 0).versionName
+    } catch (_: Throwable) {
+        null
     }
 
     private fun hasStoragePermission(): Boolean =

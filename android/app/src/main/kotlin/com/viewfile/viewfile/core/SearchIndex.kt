@@ -33,6 +33,10 @@ class SearchIndex {
         var namePool: ByteArray = ByteArray(n * 24)  // 按需扩容
         var poolPos = 0
         var sortIdx: IntArray? = null
+        // 大小写不敏感匹配用的小写名字节，按唯一名排布（foldOff 长度 = 唯一名数 + 1）。
+        // 只有小写形式不能靠 ASCII 折叠得到的名字才占位，也就是带非 ASCII 字母的名字。
+        var foldPool: ByteArray = ByteArray(0)
+        var foldOff = IntArray(0)
     }
 
     internal data class Directory(val id: Long, val reconciledMtime: Long)
@@ -225,6 +229,7 @@ class SearchIndex {
         s.nameOff = uniqOff.copyOf(uc + 1)
         s.nameRef = nameRef
         s.sortIdx = order
+        buildFoldPool(s)
 
         // 目录映射 + 统计全部构建在局部变量中，完成前不触碰当前服务代际。
         val directories = ConcurrentHashMap<String, Directory>()
@@ -357,20 +362,12 @@ class SearchIndex {
 
         fun nameContains(i: Int, tok: ByteArray): Boolean {
             val r = s.nameRef[i]
-            val a = s.nameOff[r]
-            val b = s.nameOff[r + 1]
-            val tlen = tok.size
-            if (tlen > b - a) return false
-            outer@ for (start in a..b - tlen) {
-                for (k in 0 until tlen) {
-                    var c1 = s.namePool[start + k].toInt() and 0xFF
-                    val c2 = tok[k].toInt() and 0xFF
-                    if (!caseSensitive && c1 in 0x41..0x5A) c1 += 32
-                    if (c1 != c2) continue@outer
-                }
-                return true
-            }
-            return false
+            val useFold = !caseSensitive && s.foldOff.isNotEmpty() && s.foldOff[r + 1] > s.foldOff[r]
+            // 有 Unicode 小写形式的名字直接和已经转成小写的查询词比字节。
+            val pool = if (useFold) s.foldPool else s.namePool
+            val a = if (useFold) s.foldOff[r] else s.nameOff[r]
+            val b = if (useFold) s.foldOff[r + 1] else s.nameOff[r + 1]
+            return bytesContain(pool, a, b, tok, fold = !caseSensitive && !useFold)
         }
 
         fun inScope(i: Int) = !hasScope || run {
@@ -446,6 +443,32 @@ class SearchIndex {
         return true
     }
 
+    /**
+     * 给小写形式不能靠 ASCII 折叠得到的名字（带非 ASCII 字母的）存一份小写字节。
+     * 查询词是按 Unicode 规则转小写的，名字上只做 ASCII 折叠的话，Ü、Ж 这类大写字母永远对不上。
+     */
+    private fun buildFoldPool(s: SoA) {
+        val unique = s.nameOff.size - 1
+        val off = IntArray(unique + 1)
+        var pool = ByteArray(256)
+        var pos = 0
+        for (u in 0 until unique) {
+            val a = s.nameOff[u]
+            val name = String(s.namePool, a, s.nameOff[u + 1] - a, Charsets.UTF_8)
+            if (needsUnicodeFold(name)) {
+                val bytes = name.lowercase().toByteArray(Charsets.UTF_8)
+                if (pos + bytes.size > pool.size) {
+                    pool = pool.copyOf(maxOf(pos + bytes.size, pool.size * 3 / 2))
+                }
+                bytes.copyInto(pool, pos)
+                pos += bytes.size
+            }
+            off[u + 1] = pos
+        }
+        s.foldPool = pool.copyOf(pos)
+        s.foldOff = off
+    }
+
     /** 折叠字节序比较 name(x) vs name(y) */
     private fun cmpName(s: SoA, x: Int, y: Int): Int {
         val pool = s.namePool
@@ -496,4 +519,27 @@ class SearchIndex {
             }
         }
     }
+}
+
+/** 这个名字转小写后，是否含有靠 ASCII 折叠得不到的字节，也就是带非 ASCII 的大小写字母。 */
+internal fun needsUnicodeFold(name: String): Boolean = name.lowercase() != asciiLower(name)
+
+private fun asciiLower(name: String): String = buildString(name.length) {
+    for (c in name) append(if (c in 'A'..'Z') (c.code + 32).toChar() else c)
+}
+
+/** 在 pool[a, b) 里找 tok。[fold] 为 true 时把 pool 里的 A–Z 当成小写来比。 */
+internal fun bytesContain(pool: ByteArray, a: Int, b: Int, tok: ByteArray, fold: Boolean): Boolean {
+    val tlen = tok.size
+    if (tlen > b - a) return false
+    outer@ for (start in a..b - tlen) {
+        for (k in 0 until tlen) {
+            var c1 = pool[start + k].toInt() and 0xFF
+            val c2 = tok[k].toInt() and 0xFF
+            if (fold && c1 in 0x41..0x5A) c1 += 32
+            if (c1 != c2) continue@outer
+        }
+        return true
+    }
+    return false
 }
