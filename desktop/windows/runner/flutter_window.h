@@ -2,9 +2,12 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
 
 #include <memory>
+#include <optional>
 
 #include "win32_window.h"
 
@@ -21,8 +24,21 @@ class FlutterWindow : public Win32Window {
   void OnDestroy() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
+  void UpdateTheme(HWND const window) override;
 
  private:
+  // Colours the app asked the native title bar to wear.
+  struct TitleBarTheme {
+    bool dark;
+    COLORREF caption;
+    COLORREF text;
+  };
+
+  std::optional<TitleBarTheme> title_bar_theme_;
+
+  // "viewfile/window": lets the app match the title bar to its own theme.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      window_channel_;
   // The project to run.
   flutter::DartProject project_;
 

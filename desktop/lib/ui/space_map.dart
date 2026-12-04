@@ -126,6 +126,7 @@ class _Tile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = WorkspaceColors.of(context);
     final contrast =
         ThemeData.estimateBrightnessForColor(tile.color) == Brightness.dark
         ? Colors.white
@@ -143,7 +144,7 @@ class _Tile extends StatelessWidget {
               ? MouseCursor.defer
               : SystemMouseCursors.click,
           onTap: folder == null ? null : () => onOpen(folder),
-          focusColor: accent.withValues(alpha: .45),
+          focusColor: c.inverse.withValues(alpha: 0.28),
           child: LayoutBuilder(
             builder: (context, constraints) {
               if (constraints.maxWidth < 43 || constraints.maxHeight < 25) {
@@ -153,31 +154,27 @@ class _Tile extends StatelessWidget {
                 alignment: Alignment.topLeft,
                 child: Padding(
                   padding: const EdgeInsets.all(7),
-                  child: DefaultTextStyle(
-                    style: TextStyle(
-                      color: contrast,
-                      fontSize: 11,
-                      height: 1.15,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        tile.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: VfText.caption(contrast).copyWith(
+                          fontWeight: FontWeight.w600,
+                          fontVariations: const [FontVariation.weight(600)],
+                        ),
+                      ),
+                      if (constraints.maxHeight > 45)
                         Text(
-                          tile.name,
+                          bytesLabel(tile.bytes),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
+                          style: VfText.caption(contrast),
                         ),
-                        if (constraints.maxHeight > 45)
-                          Text(
-                            bytesLabel(tile.bytes),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: metricStyle,
-                          ),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
               );

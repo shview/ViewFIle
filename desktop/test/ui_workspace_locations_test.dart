@@ -10,6 +10,7 @@ import 'package:viewfile_desktop/core/viewfile_core.dart';
 import 'package:viewfile_desktop/ui/csv_export_dialog.dart';
 import 'package:viewfile_desktop/ui/design.dart';
 import 'package:viewfile_desktop/ui/file_workspace.dart';
+import 'package:viewfile_desktop/ui/kit.dart';
 
 final _address = find.byKey(const ValueKey('desktop-path-editor'));
 
@@ -209,7 +210,7 @@ void main() {
       await tester.tap(find.byTooltip('固定目录'));
       await tester.pumpAndSettle();
       await tester.tap(
-        find.widgetWithText(PopupMenuItem<(Object, String)>, '固定当前目录'),
+        find.widgetWithText(VfMenuItem<String>, '固定当前目录'),
       );
       final store = DesktopLocationStore(directory.path);
       await _pumpUntil(
@@ -227,21 +228,20 @@ void main() {
       expect(workspace.pinReports.last, isEmpty);
       await tester.tap(find.byTooltip('固定目录'));
       await tester.pumpAndSettle();
-      expect(find.text('/相册'), findsOneWidget); // Result row, with no menu pin.
+      // Another device owns no pins, so the menu offers nothing to jump to.
+      expect(find.widgetWithText(VfMenuItem<String>, '/相册'), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       workspace.source('same.vfsnap', 'phone-a', _Index(offset: 70));
       await tester.pumpAndSettle();
       final pinMenu = find.byWidgetPredicate(
         (widget) =>
-            widget is PopupMenuButton<(Object, String)> &&
-            widget.tooltip == '固定目录',
+            widget is VfMenuButton && widget.key == const ValueKey('pin-menu'),
       );
       await _pumpUntil(tester, () async {
-        final menu = tester.widget<PopupMenuButton<(Object, String)>>(pinMenu);
-        final items = menu.itemBuilder(tester.element(pinMenu));
-        return items.whereType<PopupMenuItem<(Object, String)>>().any(
-          (item) => item.value?.$2 == '/相册',
+        final menu = tester.widget<VfMenuButton>(pinMenu);
+        return menu.menuChildren.whereType<VfMenuItem<String>>().any(
+          (item) => item.label == '/相册',
         );
       });
       expect(workspace.pinReports.last, ['/相册']);
@@ -252,7 +252,7 @@ void main() {
       await tester.tap(pinMenu);
       await tester.pumpAndSettle();
       await tester.tap(
-        find.widgetWithText(PopupMenuItem<(Object, String)>, '/相册'),
+        find.widgetWithText(VfMenuItem<String>, '/相册'),
       );
       await tester.pumpAndSettle();
       expect(workspace.folder, 71);
@@ -261,7 +261,7 @@ void main() {
       expect(workspace.folder, 0);
       await tester.enterText(
         find.descendant(
-          of: find.byType(SearchBar),
+          of: find.byType(VfSearchField),
           matching: find.byType(TextField),
         ),
         '旧搜索词',
@@ -269,11 +269,23 @@ void main() {
       workspace.pinRequest.value = (1, '/相册');
       await tester.pumpAndSettle();
       expect(workspace.folder, 71);
-      expect(workspace.state.value.$3.lastRequest?.query, isEmpty);
+      // Browsing to the pin drops the stale query instead of running it.
+      expect(
+        tester
+            .widget<TextField>(
+              find.descendant(
+                of: find.byType(VfSearchField),
+                matching: find.byType(TextField),
+              ),
+            )
+            .controller!
+            .text,
+        isEmpty,
+      );
       await tester.tap(pinMenu);
       await tester.pumpAndSettle();
       await tester.tap(
-        find.widgetWithText(PopupMenuItem<(Object, String)>, '取消固定当前目录'),
+        find.widgetWithText(VfMenuItem<String>, '取消固定当前目录'),
       );
       await _pumpUntil(tester, () async => (await store.load()).isEmpty);
       await _pumpUntil(tester, () async => workspace.pinReports.last.isEmpty);
@@ -292,22 +304,39 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(workspace.widget);
     await tester.pumpAndSettle();
-    expect(find.text('文件详情'), findsOneWidget);
     expect(find.text('修改时间'), findsOneWidget);
+    // The details pane starts closed and only takes space when asked for.
+    expect(find.text('文件详情'), findsNothing);
+    await tester.tap(find.byTooltip('详情窗格'));
+    await tester.pumpAndSettle();
+    expect(find.text('文件详情'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭详情'));
     await tester.pumpAndSettle();
     expect(find.text('文件详情'), findsNothing);
 
-    tester.view.physicalSize = const Size(610, 590);
+    tester.view.physicalSize = const Size(400, 590);
     await tester.pumpAndSettle();
     expect(find.text('修改时间'), findsNothing);
     await tester.tap(find.byTooltip('其他排序列'));
     await tester.pumpAndSettle();
     await tester.tap(
-      find.widgetWithText(CheckedPopupMenuItem<String>, '按修改时间排序'),
+      find.widgetWithText(VfMenuItem<String>, '按修改时间排序'),
     );
     await tester.pumpAndSettle();
-    expect(workspace.state.value.$3.lastRequest?.sort, 'time');
+    // Sorting a browsed folder is local to the tree; no request is made.
+    expect(workspace.state.value.$3.lastRequest, isNull);
+    await tester.tap(find.byTooltip('其他排序列'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<VfMenuItem<String>>(
+            find.widgetWithText(VfMenuItem<String>, '按修改时间排序'),
+          )
+          .selected,
+      isTrue,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('详情窗格'));
     await tester.pumpAndSettle();
     expect(find.text('文件详情'), findsOneWidget);
@@ -324,7 +353,10 @@ void main() {
     final workspace = _Workspace(directory.path);
     await tester.pumpWidget(workspace.widget);
     await tester.pumpAndSettle();
-    final search = find.widgetWithText(TextField, '搜索文件…');
+    final search = find.descendant(
+          of: find.byType(VfSearchField),
+          matching: find.byType(TextField),
+        );
     await tester.enterText(search, '相册');
     await tester.pump(const Duration(milliseconds: 180));
     await tester.pumpAndSettle();
@@ -366,7 +398,10 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(picker, null));
       await tester.pumpWidget(workspace.widget);
       await tester.pumpAndSettle();
-      await tester.enterText(find.widgetWithText(TextField, '搜索文件…'), 'jpg');
+      await tester.enterText(find.descendant(
+          of: find.byType(VfSearchField),
+          matching: find.byType(TextField),
+        ), 'jpg');
       await tester.pump(const Duration(milliseconds: 180));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('导出结果为 CSV'));

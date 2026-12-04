@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import 'package:flutter/material.dart';
 
 import '../core/viewfile_core.dart';
 import 'design.dart';
+import 'kit.dart';
 import 'space_map.dart';
 
 enum _SpaceSort { name, total, direct, parent, share, files }
@@ -32,7 +34,6 @@ class SpaceWorkspace extends StatefulWidget {
 }
 
 class _SpaceWorkspaceState extends State<SpaceWorkspace> {
-  WorkspaceColors get p => WorkspaceColors.of(context);
   final _controller = ScrollController();
   final _cache = <int, DesktopSpace>{};
   final _requests = <int, int>{};
@@ -43,6 +44,7 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
   _SpaceSort _sort = _SpaceSort.total;
   bool _descending = true;
   String? _error;
+  (int id, DateTime at)? _lastClick;
 
   @override
   void initState() {
@@ -174,6 +176,20 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
     if (_expanded.contains(id)) unawaited(_load(id));
   }
 
+  /// One click selects a folder; a second click on the same row within the
+  /// double-click time unfolds it. Handling the pair here keeps the first
+  /// click immediate.
+  void _click(int id) {
+    final now = DateTime.now();
+    final previous = _lastClick;
+    final twice =
+        previous != null &&
+        previous.$1 == id &&
+        now.difference(previous.$2) < kDoubleTapTimeout;
+    _lastClick = twice ? null : (id, now);
+    twice ? _toggle(id) : _select(id);
+  }
+
   List<DesktopSpaceRow> _sorted(DesktopSpace folder) {
     final rows = [...folder.children];
     rows.sort((a, b) {
@@ -241,39 +257,39 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
     }
   });
 
-  static const _rowHeight = 33.0;
+  static const _rowHeight = 32.0;
 
   @override
   Widget build(BuildContext context) {
     if (!widget.enabled) return const SizedBox.shrink();
+    final c = WorkspaceColors.of(context);
     final rows = _rows();
     final selected = _cache[_selected];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _breadcrumb(),
-        SizedBox(height: 11),
+        _toolbar(c),
         Expanded(
           child: LayoutBuilder(
             builder: (context, limits) {
-              final sidebar = _summary(selected);
+              final summary = _summary(c, selected);
               if (limits.maxWidth < 835) {
                 return Column(
                   children: [
-                    Expanded(flex: 6, child: _table(rows)),
-                    SizedBox(height: 10),
-                    Expanded(flex: 5, child: sidebar),
+                    Expanded(flex: 6, child: _table(c, rows)),
+                    Divider(height: 1, thickness: 1, color: c.line),
+                    Expanded(flex: 5, child: summary),
                   ],
                 );
               }
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: _table(rows)),
-                  SizedBox(width: 12),
+                  Expanded(child: _table(c, rows)),
+                  VerticalDivider(width: 1, thickness: 1, color: c.line),
                   SizedBox(
-                    width: math.min(350, limits.maxWidth * .34),
-                    child: sidebar,
+                    width: math.min(360, limits.maxWidth * .34),
+                    child: summary,
                   ),
                 ],
               );
@@ -284,248 +300,316 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
     );
   }
 
-  Widget _breadcrumb() {
+  /// Path of the selected folder, and the way back to the file list.
+  Widget _toolbar(WorkspaceColors c) {
     final path = _ancestors(_selected);
-    return Row(
-      children: [
-        IconButton(
-          onPressed: path.length <= 1
-              ? null
-              : () => _select(path[path.length - 2], reveal: true),
-          tooltip: '返回上级目录',
-          icon: Icon(Icons.arrow_upward_rounded, size: 19),
-        ),
-        Expanded(
-          child: BreadcrumbStrip(
-            child: Row(
-              children: [
-                for (var i = 0; i < path.length; i++) ...[
-                  if (i > 0)
-                    Icon(Icons.chevron_right, size: 15, color: p.secondary),
-                  TextButton(
-                    onPressed: path[i] == _selected
-                        ? null
-                        : () => _select(path[i], reveal: true),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: 180),
-                      child: Text(
-                        _folderName(path[i]),
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: path[i] == _selected ? p.ink : p.teal,
-                          fontWeight: path[i] == _selected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
+    return SizedBox(
+      height: 44,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(
+          children: [
+            VfIconButton(
+              icon: Icons.arrow_upward_rounded,
+              tooltip: '返回上级目录',
+              onPressed: path.length <= 1
+                  ? null
+                  : () => _select(path[path.length - 2], reveal: true),
+            ),
+            const SizedBox(width: 2),
+            Expanded(
+              child: BreadcrumbStrip(
+                child: Row(
+                  children: [
+                    for (var i = 0; i < path.length; i++) ...[
+                      if (i > 0)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 2),
+                          child: Icon(
+                            Icons.chevron_right_rounded,
+                            size: 14,
+                            color: c.tertiary,
+                          ),
                         ),
+                      _crumb(
+                        c,
+                        _folderName(path[i]),
+                        current: path[i] == _selected,
+                        onPressed: () => _select(path[i], reveal: true),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            VfButton(
+              label: '浏览文件',
+              icon: Icons.folder_open_outlined,
+              onPressed: () => widget.onBrowse(_selected),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _crumb(
+    WorkspaceColors c,
+    String label, {
+    required bool current,
+    required VoidCallback onPressed,
+  }) {
+    final style = VfText.body(current ? c.ink : c.secondary).copyWith(
+      fontWeight: current ? FontWeight.w500 : FontWeight.w400,
+      fontVariations: [FontVariation.weight(current ? 500 : 400)],
+    );
+    final text = ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 220),
+      child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+    );
+    if (current) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: style,
+        ),
+      );
+    }
+    return TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 26),
+        padding: const EdgeInsets.symmetric(horizontal: 5),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        foregroundColor: c.secondary,
+        overlayColor: c.selection,
+        textStyle: style,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
+      ),
+      child: text,
+    );
+  }
+
+  /// The folder tree: every unfolded folder followed by its sub-folders.
+  Widget _table(WorkspaceColors c, List<_TreeRow> rows) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _panelHeader(c, '目录树'),
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, limits) {
+              final narrow = limits.maxWidth < 540;
+              final compact = limits.maxWidth < 380;
+              final sizeWidth = narrow ? 76.0 : 88.0;
+              final parentWidth = narrow ? 76.0 : 88.0;
+              final shareWidth = narrow ? 88.0 : 108.0;
+              return Column(
+                children: [
+                  Container(
+                    height: 32,
+                    padding: const EdgeInsetsDirectional.only(end: 4),
+                    decoration: BoxDecoration(
+                      color: c.stripe,
+                      border: Border(
+                        top: BorderSide(color: c.line),
+                        bottom: BorderSide(color: c.line),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsetsDirectional.only(
+                              start: 12,
+                            ),
+                            child: _header(
+                              c,
+                              '文件夹',
+                              _SpaceSort.name,
+                              alignStart: true,
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: sizeWidth,
+                          child: _header(c, '递归大小', _SpaceSort.total),
+                        ),
+                        if (!compact)
+                          SizedBox(
+                            width: sizeWidth,
+                            child: _header(c, '直接大小', _SpaceSort.direct),
+                          ),
+                        if (!compact)
+                          SizedBox(
+                            width: parentWidth,
+                            child: _header(c, '父目录大小', _SpaceSort.parent),
+                          ),
+                        SizedBox(
+                          width: shareWidth,
+                          child: _header(c, '父目录占比', _SpaceSort.share),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView.builder(
+                      controller: _controller,
+                      itemCount: rows.length,
+                      itemExtent: _rowHeight,
+                      itemBuilder: (context, i) => _treeRow(
+                        c,
+                        rows[i],
+                        sizeWidth: sizeWidth,
+                        parentWidth: parentWidth,
+                        shareWidth: shareWidth,
+                        compact: compact,
                       ),
                     ),
                   ),
                 ],
-              ],
-            ),
+              );
+            },
           ),
-        ),
-        SizedBox(width: 8),
-        OutlinedButton.icon(
-          onPressed: () => widget.onBrowse(_selected),
-          icon: Icon(Icons.folder_open_outlined, size: 16),
-          label: Text('浏览文件'),
         ),
       ],
     );
   }
 
-  Widget _table(List<_TreeRow> rows) {
-    return _Panel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: EdgeInsets.fromLTRB(13, 9, 13, 8),
-            child: Text(
-              '目录树',
-              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-            ),
-          ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, limits) {
-                final narrow = limits.maxWidth < 540;
-                final compact = limits.maxWidth < 380;
-                final sizeWidth = narrow ? 67.0 : 80.0;
-                final parentWidth = narrow ? 70.0 : 88.0;
-                final shareWidth = narrow ? 74.0 : 102.0;
-                return Column(
-                  children: [
-                    ColoredBox(
-                      color: p.background,
-                      child: SizedBox(
-                        height: 36,
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: _header(
-                                '文件夹',
-                                _SpaceSort.name,
-                                alignStart: true,
-                              ),
-                            ),
-                            SizedBox(
-                              width: sizeWidth,
-                              child: _header('递归大小', _SpaceSort.total),
-                            ),
-                            if (!compact)
-                              SizedBox(
-                                width: sizeWidth,
-                                child: _header('直接大小', _SpaceSort.direct),
-                              ),
-                            if (!compact)
-                              SizedBox(
-                                width: parentWidth,
-                                child: _header('父目录大小', _SpaceSort.parent),
-                              ),
-                            SizedBox(
-                              width: shareWidth,
-                              child: _header('父目录占比', _SpaceSort.share),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: ListView.builder(
-                        controller: _controller,
-                        itemCount: rows.length,
-                        itemExtent: _rowHeight,
-                        itemBuilder: (context, i) {
-                          final row = rows[i];
-                          final isSelected = _selected == row.id;
-                          final folder = _cache[row.id];
-                          final visibleDepth = row.depth.clamp(0, 6);
-                          return Material(
-                            key: ValueKey(row.id),
-                            color: isSelected
-                                ? p.selection
-                                : (i.isOdd ? p.stripe : p.surface),
-                            child: InkWell(
-                              onTap: () => _select(row.id),
-                              onDoubleTap: () => _toggle(row.id),
-                              focusColor: p.accent.withValues(alpha: .29),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Row(
-                                      children: [
-                                        SizedBox(
-                                          width: 7 + visibleDepth * 13.0,
-                                        ),
-                                        SizedBox(
-                                          width: 25,
-                                          child: IconButton(
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                            padding: EdgeInsets.zero,
-                                            tooltip: _expanded.contains(row.id)
-                                                ? '收起目录'
-                                                : '展开目录',
-                                            onPressed:
-                                                folder?.children.isEmpty == true
-                                                ? null
-                                                : () => _toggle(row.id),
-                                            icon: Icon(
-                                              folder?.children.isEmpty == true
-                                                  ? Icons.horizontal_rule
-                                                  : _expanded.contains(row.id)
-                                                  ? Icons.expand_more
-                                                  : Icons.chevron_right,
-                                              color: p.secondary,
-                                              size: 17,
-                                            ),
-                                          ),
-                                        ),
-                                        Icon(
-                                          _expanded.contains(row.id)
-                                              ? Icons.folder_open
-                                              : Icons.folder_outlined,
-                                          size: 17,
-                                          color: isSelected
-                                              ? p.teal
-                                              : p.secondary,
-                                        ),
-                                        SizedBox(width: 7),
-                                        Expanded(
-                                          child: Tooltip(
-                                            message: widget.index.pathOf(
-                                              row.id,
-                                            ),
-                                            child: Text(
-                                              row.name,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: isSelected
-                                                    ? FontWeight.w700
-                                                    : FontWeight.w500,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  _value(row.total, sizeWidth),
-                                  if (!compact) _value(row.direct, sizeWidth),
-                                  if (!compact) _value(row.parent, parentWidth),
-                                  _ratio(row.ratio, shareWidth),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        ],
+  Widget _panelHeader(WorkspaceColors c, String title) => SizedBox(
+    height: 40,
+    child: Padding(
+      padding: const EdgeInsetsDirectional.only(start: 12, end: 8),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: VfText.bodyStrong(c.ink),
+        ),
       ),
-    );
-  }
+    ),
+  );
 
-  Widget _header(String title, _SpaceSort sort, {bool alignStart = false}) {
+  Widget _header(
+    WorkspaceColors c,
+    String title,
+    _SpaceSort sort, {
+    bool alignStart = false,
+  }) {
+    final selected = sort == _sort;
+    final numeric = !alignStart;
     return InkWell(
       onTap: () => _sortBy(sort),
-      focusColor: p.accent.withValues(alpha: .32),
+      overlayColor: WidgetStatePropertyAll(c.selection),
       child: Padding(
-        padding: EdgeInsets.only(
-          left: alignStart ? 13 : 1,
-          right: alignStart ? 1 : 5,
+        padding: EdgeInsetsDirectional.only(
+          start: alignStart ? 0 : 1,
+          end: alignStart ? 1 : 6,
         ),
         child: Row(
-          mainAxisAlignment: alignStart
-              ? MainAxisAlignment.start
-              : MainAxisAlignment.end,
+          mainAxisAlignment: numeric
+              ? MainAxisAlignment.end
+              : MainAxisAlignment.start,
           children: [
+            if (numeric && selected) _sortArrow(c),
             Flexible(
               child: Text(
                 title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  fontSize: 11,
-                  color: sort == _sort ? p.teal : p.secondary,
-                ),
+                style: VfText.label(selected ? c.ink : c.secondary),
               ),
             ),
-            if (sort == _sort)
-              Icon(
-                _descending ? Icons.arrow_drop_down : Icons.arrow_drop_up,
-                size: 15,
-                color: p.teal,
+            if (!numeric && selected) ...[
+              const SizedBox(width: 2),
+              _sortArrow(c),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sortArrow(WorkspaceColors c) => Icon(
+    _descending ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
+    size: 11,
+    color: c.ink,
+  );
+
+  Widget _treeRow(
+    WorkspaceColors c,
+    _TreeRow row, {
+    required double sizeWidth,
+    required double parentWidth,
+    required double shareWidth,
+    required bool compact,
+  }) {
+    final isSelected = _selected == row.id;
+    final folder = _cache[row.id];
+    final empty = folder?.children.isEmpty == true;
+    final expanded = _expanded.contains(row.id);
+    final visibleDepth = row.depth.clamp(0, 6);
+    return Material(
+      key: ValueKey(row.id),
+      color: isSelected ? c.selection : Colors.transparent,
+      child: InkWell(
+        onTap: () => _click(row.id),
+        hoverColor: isSelected ? c.selectionStrong : c.hover,
+        child: Stack(
+          children: [
+            Container(
+              height: _rowHeight,
+              padding: const EdgeInsetsDirectional.only(end: 8),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: c.line)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      children: [
+                        SizedBox(width: 8 + visibleDepth * 14.0),
+                        SizedBox(
+                          width: 20,
+                          child: empty ? null : _expander(row.id, expanded),
+                        ),
+                        Icon(Icons.folder_rounded, size: 16, color: c.folder),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Tooltip(
+                            message: widget.index.pathOf(row.id),
+                            waitDuration: const Duration(milliseconds: 700),
+                            child: Text(
+                              row.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: VfText.bodyMedium(c.ink),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  _value(c, row.total, sizeWidth),
+                  if (!compact) _value(c, row.direct, sizeWidth),
+                  if (!compact) _value(c, row.parent, parentWidth),
+                  _ratio(c, row.ratio, shareWidth),
+                ],
+              ),
+            ),
+            if (isSelected)
+              PositionedDirectional(
+                start: 0,
+                top: 0,
+                bottom: 1,
+                width: 2,
+                child: IgnorePointer(child: ColoredBox(color: c.interactive)),
               ),
           ],
         ),
@@ -533,161 +617,151 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
     );
   }
 
-  Widget _value(int? value, double width) => SizedBox(
+  /// Chevron in front of a folder with children; its taps never select the row.
+  Widget _expander(int id, bool expanded) {
+    final c = WorkspaceColors.of(context);
+    return Tooltip(
+      message: expanded ? '收起目录' : '展开目录',
+      waitDuration: const Duration(milliseconds: 600),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _toggle(id),
+          child: Center(
+            child: Icon(
+              expanded
+                  ? Icons.keyboard_arrow_down_rounded
+                  : Icons.keyboard_arrow_right_rounded,
+              size: 16,
+              color: c.secondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _value(WorkspaceColors c, int? value, double width) => SizedBox(
     width: width,
     child: Padding(
-      padding: EdgeInsets.only(right: 7),
+      padding: const EdgeInsetsDirectional.only(start: 2, end: 6),
       child: Text(
         value != null ? bytesLabel(value) : '—',
         textAlign: TextAlign.right,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: metricStyle.copyWith(fontSize: 12, color: p.ink),
+        style: VfText.caption(c.ink),
       ),
     ),
   );
 
-  Widget _ratio(double? value, double width) => SizedBox(
+  Widget _ratio(WorkspaceColors c, double? value, double width) => SizedBox(
     width: width,
     child: Padding(
-      padding: EdgeInsets.symmetric(horizontal: 5),
+      padding: const EdgeInsetsDirectional.only(start: 6, end: 6),
       child: Row(
         children: [
           Expanded(
             child: value == null
-                ? SizedBox.shrink()
+                ? const SizedBox.shrink()
                 : ClipRRect(
                     borderRadius: BorderRadius.circular(2),
                     child: LinearProgressIndicator(
                       value: value.clamp(0.0, 1.0),
-                      color: value >= .5 ? p.teal : p.bar,
-                      backgroundColor: p.line,
-                      minHeight: 5,
+                      color: c.isDark
+                          ? c.secondary
+                          : c.ink.withValues(alpha: 0.34),
+                      backgroundColor: c.line,
+                      minHeight: 4,
                     ),
                   ),
           ),
-          SizedBox(width: 4),
+          const SizedBox(width: 5),
           Text(
             value == null ? '—' : percentLabel(value),
-            style: metricStyle.copyWith(color: p.secondary, fontSize: 11),
+            style: VfText.caption(c.secondary),
           ),
         ],
       ),
     ),
   );
 
-  Widget _summary(DesktopSpace? selected) {
+  /// Selected folder: headline figures, the tree-map of its children and a
+  /// legend for the largest of them.
+  Widget _summary(WorkspaceColors c, DesktopSpace? selected) {
     if (selected == null) {
-      return _Panel(
-        child: _error == null
-            ? Center(child: CircularProgressIndicator(strokeWidth: 2))
-            : BlankState(
-                icon: Icons.error_outline,
-                title: '无法计算目录大小',
-                detail: _error,
-                action: OutlinedButton(
-                  onPressed: () => _load(_selected, refresh: true),
-                  child: Text('重试'),
-                ),
+      return _error == null
+          ? const Center(
+              child: SizedBox(
+                width: 120,
+                child: LinearProgressIndicator(minHeight: 2),
               ),
-      );
+            )
+          : BlankState(
+              compact: true,
+              icon: Icons.error_outline_rounded,
+              title: '无法计算目录大小',
+              detail: _error,
+              action: VfButton(
+                label: '重试',
+                onPressed: () => _load(_selected, refresh: true),
+              ),
+            );
     }
-    final tiles = _tiles(selected);
-    return _Panel(
+    final tiles = _tiles(c, selected);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
       child: LayoutBuilder(
         builder: (context, limits) {
           final small = limits.maxHeight < 314;
-          return Padding(
-            padding: EdgeInsets.all(small ? 10 : 13),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  _folderName(_selected),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: p.secondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                _folderName(_selected),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: VfText.caption(c.tertiary),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                bytesLabel(selected.total),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: VfText.stat(c.ink),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '直接 ${bytesLabel(selected.direct)} · ${countLabel(selected.files)} 个文件',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: VfText.caption(c.secondary),
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: SpaceMap(
+                  tiles: tiles,
+                  total: selected.total,
+                  onOpen: (id) => _select(id, reveal: true),
                 ),
-                SizedBox(height: 2),
-                Text(
-                  bytesLabel(selected.total),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: metricStyle.copyWith(
-                    fontSize: small ? 21 : 30,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '直接 ${bytesLabel(selected.direct)}',
-                        overflow: TextOverflow.ellipsis,
-                        style: metricStyle.copyWith(
-                          fontSize: 11,
-                          color: p.secondary,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      '${countLabel(selected.files)} 个文件',
-                      style: metricStyle.copyWith(
-                        fontSize: 11,
-                        color: p.secondary,
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: small ? 7 : 12),
-                Expanded(
-                  child: SpaceMap(
-                    tiles: tiles,
-                    total: selected.total,
-                    onOpen: (id) => _select(id, reveal: true),
-                  ),
-                ),
-                if (!small) ...[
-                  SizedBox(height: 7),
-                  for (final tile in tiles.take(limits.maxHeight < 410 ? 2 : 4))
-                    _legend(tile, selected.total),
-                ],
+              ),
+              if (!small) ...[
+                const SizedBox(height: 10),
+                for (final tile in tiles.take(limits.maxHeight < 410 ? 2 : 4))
+                  _legend(c, tile, selected.total),
               ],
-            ),
+            ],
           );
         },
       ),
     );
   }
 
-  List<SpaceTile> _tiles(DesktopSpace selected) {
-    final palette = p.dark
-        ? const [
-            Color(0xff285e58),
-            Color(0xff315460),
-            Color(0xff3a5d51),
-            Color(0xff35546b),
-            Color(0xff74542f),
-            Color(0xff4b726a),
-            Color(0xff4b6245),
-            Color(0xff715746),
-            Color(0xff4c6068),
-          ]
-        : const [
-            Color(0xff126b61),
-            Color(0xff477b8a),
-            Color(0xffb4d0c0),
-            Color(0xff2b5563),
-            Color(0xffe5ab5c),
-            Color(0xff80aa9e),
-            Color(0xff5b775a),
-            Color(0xffb4916b),
-            Color(0xff506970),
-          ];
+  /// Largest children first along the tree-map ramp; loose files and the
+  /// long tail of small folders get neutral tiles.
+  List<SpaceTile> _tiles(WorkspaceColors c, DesktopSpace selected) {
+    final palette = c.ramp.reversed.toList();
     final bySize = selected.children.where((e) => e.total > 0).toList()
       ..sort((a, b) => b.total.compareTo(a.total));
     var consumed = selected.direct;
@@ -708,7 +782,7 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
         SpaceTile(
           name: '本级文件',
           bytes: selected.direct,
-          color: p.dark ? const Color(0xff395560) : const Color(0xffb0c3cc),
+          color: c.isDark ? const Color(0xff2a2a2e) : const Color(0xffe4e4e7),
         ),
       );
     }
@@ -717,7 +791,7 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
         SpaceTile(
           name: '其余子目录',
           bytes: selected.total - consumed,
-          color: p.dark ? const Color(0xff354a43) : const Color(0xffccd8cf),
+          color: c.isDark ? const Color(0xff202023) : const Color(0xffececee),
         ),
       );
     }
@@ -725,46 +799,50 @@ class _SpaceWorkspaceState extends State<SpaceWorkspace> {
     return tiles;
   }
 
-  Widget _legend(SpaceTile tile, int total) {
+  Widget _legend(WorkspaceColors c, SpaceTile tile, int total) {
     final id = tile.folderId;
     return InkWell(
       onTap: id == null ? null : () => _select(id, reveal: true),
-      child: Padding(
-        padding: EdgeInsets.symmetric(vertical: 3),
+      hoverColor: c.hover,
+      child: SizedBox(
+        height: 24,
         child: Row(
           children: [
-            SizedBox(width: 8, height: 8, child: ColoredBox(color: tile.color)),
-            SizedBox(width: 7),
+            SizedBox(
+              width: 8,
+              height: 8,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: tile.color,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
             Expanded(
               child: Text(
                 tile.name,
+                maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11),
+                style: VfText.caption(c.ink),
               ),
             ),
-            SizedBox(width: 5),
-            Text(
-              bytesLabel(tile.bytes),
-              style: metricStyle.copyWith(fontSize: 11, color: p.secondary),
-            ),
-            SizedBox(width: 8),
-            Text(
-              percentLabel(total == 0 ? 0 : tile.bytes / total),
-              style: metricStyle.copyWith(fontSize: 11, color: p.secondary),
+            const SizedBox(width: 8),
+            Text(bytesLabel(tile.bytes), style: VfText.caption(c.secondary)),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 48,
+              child: Text(
+                percentLabel(total == 0 ? 0 : tile.bytes / total),
+                textAlign: TextAlign.right,
+                style: VfText.caption(c.secondary),
+              ),
             ),
           ],
         ),
       ),
     );
   }
-}
-
-class _Panel extends StatelessWidget {
-  const _Panel({required this.child});
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Card.outlined(child: child);
 }
 
 class _TreeRow {

@@ -10,6 +10,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'core/desktop_control.dart';
 import 'core/viewfile_core.dart';
 import 'ui/design.dart';
+import 'ui/kit.dart';
 import 'ui/file_workspace.dart';
 import 'ui/quick_actions.dart';
 import 'ui/snapshot_workspace.dart';
@@ -86,6 +87,9 @@ class _ViewFileAppState extends State<ViewFileApp> {
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      // Above the navigator, so dialogs can post messages too.
+      builder: (context, child) =>
+          VfToastHost(child: child ?? const SizedBox.shrink()),
       home: _DesktopHome(
         adb: widget.adb,
         store: _store,
@@ -216,6 +220,30 @@ class _DesktopHomeState extends State<_DesktopHome> {
   }
 
   Future<AppExitResponse> _onExitRequested() async {
+    // Transfers and exports leave half-written files behind when cut off.
+    if (mounted && DesktopActivity.instance.isActive) {
+      final leave = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('仍有操作进行中'),
+          content: const Text('文件传输或导出还没有结束，现在退出会在手机或电脑上留下未完成的临时文件。仍要退出吗？'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('继续等待'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: WorkspaceColors.of(context).danger,
+              ),
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('仍然退出'),
+            ),
+          ],
+        ),
+      );
+      if (leave != true) return AppExitResponse.cancel;
+    }
     await _shutDown();
     return AppExitResponse.exit;
   }
@@ -699,9 +727,13 @@ class _DesktopHomeState extends State<_DesktopHome> {
       ],
       confirmButtonText: '使用此程序',
     );
-    if (!mounted || file == null || _reading || _closing || _switchingAdb) {
-      return;
+    if (!mounted || file == null || _closing || _switchingAdb) return;
+    // A sync cycle is in flight most of the time while a phone is connected;
+    // wait for it to finish rather than drop the choice.
+    while (mounted && !_closing && !_switchingAdb && _reading) {
+      await Future<void>.delayed(const Duration(milliseconds: 80));
     }
+    if (!mounted || _closing || _switchingAdb) return;
     if (file.name.toLowerCase() != 'adb.exe') {
       setState(() => _detail = '请选择 Android Platform Tools 中的 adb.exe。');
       return;
@@ -844,9 +876,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
     }
   }
 
-  void _showMessage(String text) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
-  }
+  void _showMessage(String text) => VfToastHost.show(context, text);
 
   DesktopSnapshot? _currentForCompare() {
     final index = _liveIndex;
@@ -940,7 +970,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
 
   @override
   Widget build(BuildContext context) {
-    final p = WorkspaceColors.of(context);
+    final c = WorkspaceColors.of(context);
     final activeSnapshot = _activeSnapshot;
     final active = _activeIndex;
     final activeView = _workspace;
@@ -958,154 +988,98 @@ class _DesktopHomeState extends State<_DesktopHome> {
       child: Focus(
         autofocus: true,
         skipTraversal: true,
-        child: Scaffold(
-          body: SafeArea(
+        child: TitleBarSync(
+          child: Material(
+            type: MaterialType.canvas,
+            color: c.background,
             child: LayoutBuilder(
               builder: (context, limits) {
                 final canExpand = limits.maxWidth >= 720;
                 final compact =
                     !canExpand || (_compactSidebar ?? limits.maxWidth < 900);
-                final horizontalInset = limits.maxWidth >= 1100 ? 24.0 : 14.0;
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _sidebar(p, compact),
+                    _sidebar(c, compact, canExpand),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          _toolbar(p, activeSnapshot, compact, canExpand),
-                          if (_detail != null && !_online)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 18,
-                                vertical: 6,
-                              ),
-                              color: p.warningSurface,
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    Icons.info_outline,
-                                    size: 15,
-                                    color: p.warning,
-                                  ),
-                                  const SizedBox(width: 7),
-                                  Expanded(
-                                    child: Text(
-                                      _detail!,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: p.warning,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ),
-                                  IconButton(
-                                    visualDensity: VisualDensity.compact,
-                                    tooltip: '关闭提示',
-                                    onPressed: () =>
-                                        setState(() => _detail = null),
-                                    icon: Icon(
-                                      Icons.close,
-                                      size: 15,
-                                      color: p.warning,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                          if (_detail != null && !_online) _detailBanner(c),
                           Expanded(
-                            child: Padding(
-                              padding: EdgeInsets.fromLTRB(
-                                horizontalInset,
-                                16,
-                                horizontalInset,
-                                14,
-                              ),
-                              child: IndexedStack(
-                                index: activeView,
-                                sizing: StackFit.expand,
-                                children: [
-                                  TickerMode(
-                                    enabled: activeView == 0,
-                                    child: active == null
-                                        ? _noData()
-                                        : SpaceWorkspace(
-                                            index: active,
-                                            epoch: _source,
-                                            revision: revision,
-                                            initialFolder: _spaceFolder,
-                                            enabled: activeView == 0,
-                                            onBrowse: (folder) => _showFolder(
-                                              folder,
-                                              workspace: 1,
-                                            ),
+                            child: IndexedStack(
+                              index: activeView,
+                              sizing: StackFit.expand,
+                              children: [
+                                TickerMode(
+                                  enabled: activeView == 0,
+                                  child: active == null
+                                      ? _noData()
+                                      : SpaceWorkspace(
+                                          index: active,
+                                          epoch: _source,
+                                          revision: revision,
+                                          initialFolder: _spaceFolder,
+                                          enabled: activeView == 0,
+                                          onBrowse: (folder) =>
+                                              _showFolder(folder, workspace: 1),
+                                        ),
+                                ),
+                                TickerMode(
+                                  enabled: activeView == 1,
+                                  child: active == null
+                                      ? _noData()
+                                      : FileWorkspace(
+                                          key: _fileWorkspace,
+                                          index: active,
+                                          source: _source,
+                                          revision: revision,
+                                          folder: _folder,
+                                          adb: _adb,
+                                          device: _entryActions,
+                                          locationSerial: _locationSerial,
+                                          onPinnedPathsChanged: (paths) =>
+                                              _setPinnedPaths(
+                                                locationScope,
+                                                paths,
+                                              ),
+                                          requestedPinnedPath:
+                                              _requestedPinnedSource == _source
+                                              ? _requestedPinnedPath
+                                              : null,
+                                          pinnedPathRequest: _pinnedPathRequest,
+                                          store: _store,
+                                          enabled: activeView == 1,
+                                          onFolderChanged: (folder) => setState(
+                                            () => _setBrowseFolder(folder),
                                           ),
+                                          onSpace: (folder) =>
+                                              _showFolder(folder, workspace: 0),
+                                          onChanged: () => unawaited(_cycle()),
+                                        ),
+                                ),
+                                TickerMode(
+                                  enabled: activeView == 2,
+                                  child: SnapshotWorkspace(
+                                    history: _history,
+                                    live: _currentForCompare(),
+                                    activePath: activeSnapshot?.summary.path,
+                                    loading: _saving,
+                                    onOpen: _openSnapshot,
+                                    onSave: _liveIndex == null
+                                        ? null
+                                        : _saveSnapshot,
+                                    onImport: _importSnapshot,
+                                    onLive: _liveIndex == null
+                                        ? null
+                                        : _showLive,
+                                    openSnapshot: _store.open,
                                   ),
-                                  TickerMode(
-                                    enabled: activeView == 1,
-                                    child: active == null
-                                        ? _noData()
-                                        : FileWorkspace(
-                                            key: _fileWorkspace,
-                                            index: active,
-                                            source: _source,
-                                            revision: revision,
-                                            folder: _folder,
-                                            adb: _adb,
-                                            device: _entryActions,
-                                            locationSerial: _locationSerial,
-                                            onPinnedPathsChanged: (paths) =>
-                                                _setPinnedPaths(
-                                                  locationScope,
-                                                  paths,
-                                                ),
-                                            requestedPinnedPath:
-                                                _requestedPinnedSource ==
-                                                    _source
-                                                ? _requestedPinnedPath
-                                                : null,
-                                            pinnedPathRequest:
-                                                _pinnedPathRequest,
-                                            store: _store,
-                                            enabled: activeView == 1,
-                                            onFolderChanged: (folder) =>
-                                                setState(
-                                                  () =>
-                                                      _setBrowseFolder(folder),
-                                                ),
-                                            onSpace: (folder) => _showFolder(
-                                              folder,
-                                              workspace: 0,
-                                            ),
-                                            onChanged: () =>
-                                                unawaited(_cycle()),
-                                          ),
-                                  ),
-                                  TickerMode(
-                                    enabled: activeView == 2,
-                                    child: SnapshotWorkspace(
-                                      history: _history,
-                                      live: _currentForCompare(),
-                                      activePath: activeSnapshot?.summary.path,
-                                      loading: _saving,
-                                      onOpen: _openSnapshot,
-                                      onSave: _liveIndex == null
-                                          ? null
-                                          : _saveSnapshot,
-                                      onImport: _importSnapshot,
-                                      onLive: _liveIndex == null
-                                          ? null
-                                          : _showLive,
-                                      openSnapshot: _store.open,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
                           ),
-                          _footer(p, activeSnapshot, active),
+                          _statusBar(c, activeSnapshot, active),
                         ],
                       ),
                     ),
@@ -1119,8 +1093,8 @@ class _DesktopHomeState extends State<_DesktopHome> {
     );
   }
 
+  /// Explanation shown while there is no index to browse, live or saved.
   Widget _noData() {
-    final p = WorkspaceColors.of(context);
     final device = _chosen;
     final busy =
         device?.ready == true &&
@@ -1136,108 +1110,106 @@ class _DesktopHomeState extends State<_DesktopHome> {
       ),
       _ => ('连接 Android 手机', '连接 USB 并在手机上授权调试，或打开本机快照。'),
     };
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: p.surface,
-        border: Border.all(color: p.line),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: BlankState(
-        icon: Icons.usb_rounded,
-        title: title,
-        detail: description,
-        action: busy
-            ? const SizedBox(
-                width: 100,
-                child: LinearProgressIndicator(minHeight: 2),
-              )
-            : FilledButton.icon(
-                onPressed: () => _cycle(forceDiscovery: true),
-                icon: const Icon(Icons.usb, size: 16),
-                label: const Text('检测设备'),
-              ),
-      ),
+    return BlankState(
+      icon: Icons.usb_rounded,
+      title: title,
+      detail: description,
+      action: busy
+          ? const SizedBox(
+              width: 120,
+              child: LinearProgressIndicator(minHeight: 2),
+            )
+          : FilledButton.icon(
+              onPressed: () => _cycle(forceDiscovery: true),
+              icon: const Icon(Icons.usb, size: 15),
+              label: const Text('检测设备'),
+            ),
     );
   }
+
+  static const _sidebarWidth = 224.0;
+  static const _railWidth = 56.0;
 
   static const _areas = [
     (1, Icons.search_rounded, Icons.search_rounded, '文件搜索'),
     (0, Icons.bar_chart_outlined, Icons.bar_chart_rounded, '空间分析'),
-    (2, Icons.layers_outlined, Icons.layers_outlined, '快照对比'),
+    (2, Icons.layers_outlined, Icons.layers_rounded, '快照对比'),
   ];
 
-  Widget _sidebar(WorkspaceColors p, bool compact) {
-    final device = _chosen;
+  static const _appearances = [
+    (ThemeMode.system, Icons.brightness_auto_outlined, '外观：跟随系统'),
+    (ThemeMode.light, Icons.light_mode_outlined, '外观：浅色'),
+    (ThemeMode.dark, Icons.dark_mode_outlined, '外观：深色'),
+  ];
+
+  Widget _sidebar(WorkspaceColors c, bool compact, bool canExpand) {
     final paths = _activeIndex != null && _pinnedScope == _locationScope
         ? _pinnedPaths
         : const <String>[];
     return Container(
       key: const ValueKey('workspace-sidebar'),
-      width: compact ? 62 : 208,
+      width: compact ? _railWidth : _sidebarWidth,
       decoration: BoxDecoration(
-        color: p.rail,
-        border: Border(right: BorderSide(color: p.line)),
+        color: c.chrome,
+        border: Border(right: BorderSide(color: c.line)),
       ),
-      padding: EdgeInsets.fromLTRB(compact ? 8 : 12, 12, compact ? 8 : 12, 8),
+      padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            height: 33,
+            height: 32,
             child: Row(
-              mainAxisAlignment: compact
-                  ? MainAxisAlignment.center
-                  : MainAxisAlignment.start,
               children: [
-                SizedBox(
-                  width: compact ? 28 : 35,
+                Expanded(
                   child: Align(
                     alignment: compact
                         ? Alignment.center
-                        : Alignment.centerRight,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: p.teal,
-                        borderRadius: const BorderRadius.only(
-                          topLeft: Radius.circular(7),
-                          topRight: Radius.circular(7),
-                          bottomRight: Radius.circular(7),
-                          bottomLeft: Radius.circular(3),
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(5),
-                        child: Icon(
-                          Icons.folder_open_outlined,
-                          size: 17,
-                          color: p.scheme.onPrimary,
-                        ),
-                      ),
+                        : Alignment.centerLeft,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const _AppMark(),
+                        if (!compact) ...[
+                          const SizedBox(width: 10),
+                          Text('ViewFile', style: VfText.title(c.ink)),
+                        ],
+                      ],
                     ),
                   ),
                 ),
-                if (!compact) ...[
-                  const SizedBox(width: 9),
-                  Text(
-                    'ViewFile',
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
+                if (!compact && canExpand)
+                  VfIconButton(
+                    icon: Icons.view_sidebar_outlined,
+                    tooltip: '折叠侧栏',
+                    onPressed: () => setState(() => _compactSidebar = true),
                   ),
-                ],
               ],
             ),
           ),
-          const SizedBox(height: 20),
+          if (compact && canExpand) ...[
+            const SizedBox(height: 6),
+            Center(
+              child: VfIconButton(
+                icon: Icons.view_sidebar_outlined,
+                size: 36,
+                tooltip: '展开侧栏',
+                onPressed: () => setState(() => _compactSidebar = false),
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          _quickActionsEntry(c, compact),
+          const SizedBox(height: 8),
           Expanded(
             child: ListView(
-              padding: const EdgeInsets.only(bottom: 4),
+              padding: EdgeInsets.zero,
               children: [
-                if (!compact) _sidebarLabel(p, '工作区'),
+                if (!compact) const VfSectionLabel('工作区'),
                 for (final (area, normal, selected, label) in _areas)
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 3),
-                    child: _WorkspaceNavigationItem(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: VfNavItem(
                       key: ValueKey('workspace-$area'),
                       label: label,
                       icon: _workspace == area ? selected : normal,
@@ -1247,19 +1219,18 @@ class _DesktopHomeState extends State<_DesktopHome> {
                     ),
                   ),
                 if (paths.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  if (!compact) _sidebarLabel(p, '固定目录'),
+                  const SizedBox(height: 12),
+                  if (!compact) const VfSectionLabel('固定目录'),
                   for (final path in paths)
                     Padding(
-                      padding: const EdgeInsets.only(bottom: 3),
-                      child: _WorkspaceNavigationItem(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: VfNavItem(
                         key: ValueKey('pinned-location:$path'),
                         label: path == '/' ? '设备' : path.split('/').last,
                         tooltip: path,
                         icon: Icons.folder_outlined,
                         compact: compact,
                         selected: _workspace == 1 && _folderPath == path,
-                        subdued: true,
                         onPressed: () => _openPinnedPath(path),
                       ),
                     ),
@@ -1267,252 +1238,228 @@ class _DesktopHomeState extends State<_DesktopHome> {
               ],
             ),
           ),
-          Divider(height: 12, color: p.line, thickness: 1),
-          PopupMenuButton<String>(
-            tooltip: '设备连接',
-            position: PopupMenuPosition.over,
-            onSelected: (value) {
-              switch (value) {
-                case '@adb':
-                  unawaited(_chooseAdb());
-                case '@refresh':
-                  unawaited(_cycle(forceDiscovery: true));
-                case '@toggle':
-                  _toggleSync();
-                default:
-                  _choose(value);
-              }
-            },
-            itemBuilder: (context) => [
-              for (final row in _devices)
-                CheckedPopupMenuItem(
-                  checked: row.serial == _serial,
-                  value: row.serial,
-                  child: Text('${row.model} (${row.serial})'),
-                ),
-              if (_devices.isNotEmpty) const PopupMenuDivider(),
-              const PopupMenuItem(value: '@refresh', child: Text('检测设备')),
-              PopupMenuItem(
-                value: '@toggle',
-                child: Text(_holdAutoConnect ? '继续同步' : '暂停同步'),
+          _deviceFooter(c, compact),
+          if (compact)
+            Center(
+              child: VfIconButton(
+                icon: Icons.refresh,
+                size: 36,
+                tooltip: '刷新',
+                onPressed: () => unawaited(_cycle(forceDiscovery: true)),
               ),
-              const PopupMenuItem(value: '@adb', child: Text('选择 adb.exe')),
+            ),
+          const SizedBox(height: 8),
+          _appearanceControl(compact),
+        ],
+      ),
+    );
+  }
+
+  /// Linear-style command entry at the top of the sidebar.
+  Widget _quickActionsEntry(WorkspaceColors c, bool compact) => compact
+      ? Center(
+          child: VfIconButton(
+            icon: Icons.keyboard_command_key,
+            size: 36,
+            tooltip: '快捷操作（Ctrl+K）',
+            onPressed: () => unawaited(_openQuickActions()),
+          ),
+        )
+      : TextButton(
+          onPressed: () => unawaited(_openQuickActions()),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(0, 30),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            backgroundColor: c.sunken,
+            foregroundColor: c.secondary,
+            overlayColor: c.selection,
+            textStyle: VfText.caption(c.secondary),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(6),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.keyboard_command_key, size: 15, color: c.tertiary),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('快捷操作')),
+              const VfKbd('Ctrl K'),
             ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: compact ? 44 : 33,
-                    child: Center(
-                      child: Icon(
-                        Icons.phone_android_rounded,
-                        size: 19,
-                        color: p.secondary,
-                      ),
-                    ),
-                  ),
-                  if (!compact) ...[
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            device?.model ??
-                                _activeSnapshot?.summary.model ??
-                                '设备连接',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: p.ink,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          Row(
-                            children: [
-                              if (_online) ...[
-                                _statusDot(p.success),
-                                const SizedBox(width: 5),
-                              ],
-                              Expanded(
-                                child: Text(
-                                  _health,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: p.secondary,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ),
+          ),
+        );
+
+  /// Device picker and sync state. The whole block opens the device menu.
+  Widget _deviceFooter(WorkspaceColors c, bool compact) {
+    final model = _chosen?.model ?? _activeSnapshot?.summary.model ?? '设备连接';
+    void select(String value) {
+      switch (value) {
+        case '@adb':
+          unawaited(_chooseAdb());
+        case '@refresh':
+          unawaited(_cycle(forceDiscovery: true));
+        case '@toggle':
+          _toggleSync();
+        default:
+          _choose(value);
+      }
+    }
+
+    // A quiet button cannot host an Expanded child, so the trigger is an
+    // InkWell and the menu is attached directly.
+    final trigger = MenuAnchor(
+      alignmentOffset: const Offset(0, 4),
+      menuChildren: [
+        for (final row in _devices)
+          VfMenuItem<String>(
+            label: '${row.model} (${row.serial})',
+            value: row.serial,
+            selected: row.serial == _serial,
+            autofocus: row.serial == _serial || _devices.first == row,
+            onPressed: () => select(row.serial),
+          ),
+        if (_devices.isNotEmpty) const VfMenuDivider(),
+        VfMenuItem<String>(
+          autofocus: _devices.isEmpty,
+          label: '检测设备',
+          onPressed: () => select('@refresh'),
+        ),
+        VfMenuItem<String>(
+          label: _holdAutoConnect ? '继续同步' : '暂停同步',
+          onPressed: () => select('@toggle'),
+        ),
+        VfMenuItem<String>(
+          label: '选择 adb.exe',
+          onPressed: () => select('@adb'),
+        ),
+      ],
+      builder: (context, controller, _) => Material(
+        color: controller.isOpen ? c.hover : Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          hoverColor: c.hover,
+          onTap: controller.isOpen ? controller.close : controller.open,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 6),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.phone_android_rounded,
+                  size: 16,
+                  color: _online ? c.success : c.secondary,
+                ),
+                if (!compact) ...[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          model,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: VfText.caption(c.ink),
+                        ),
+                        const SizedBox(height: 1),
+                        Row(
+                          children: [
+                            if (_online) ...[
+                              VfStatusDot(c.success),
+                              const SizedBox(width: 6),
                             ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    Icon(Icons.unfold_more, color: p.secondary, size: 15),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          PopupMenuButton<ThemeMode>(
-            tooltip: '外观',
-            onSelected: (mode) => unawaited(widget.onAppearance(mode)),
-            itemBuilder: (context) => [
-              for (final (mode, title) in [
-                (ThemeMode.system, '跟随系统'),
-                (ThemeMode.light, '浅色'),
-                (ThemeMode.dark, '深色'),
-              ])
-                CheckedPopupMenuItem(
-                  checked: mode == widget.appearance,
-                  value: mode,
-                  child: Text(title),
-                ),
-            ],
-            child: SizedBox(
-              height: 32,
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: compact ? 44 : 33,
-                    child: Icon(
-                      p.dark
-                          ? Icons.dark_mode_outlined
-                          : Icons.light_mode_outlined,
-                      size: 17,
-                      color: p.secondary,
+                            Expanded(
+                              child: Text(
+                                _health,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: VfText.micro(c.tertiary),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
-                  if (!compact)
-                    Expanded(
-                      child: Text(
-                        '外观',
-                        style: TextStyle(color: p.secondary, fontSize: 12),
-                      ),
-                    ),
-                  if (!compact)
-                    Icon(Icons.more_horiz, size: 16, color: p.secondary),
                 ],
-              ),
+              ],
             ),
           ),
-        ],
+        ),
       ),
+    );
+    return Row(
+      children: [
+        Expanded(
+          child: compact ? Tooltip(message: '设备连接', child: trigger) : trigger,
+        ),
+        if (!compact)
+          VfIconButton(
+            icon: Icons.refresh,
+            tooltip: '刷新',
+            onPressed: () => unawaited(_cycle(forceDiscovery: true)),
+          ),
+      ],
     );
   }
 
-  Widget _sidebarLabel(WorkspaceColors p, String text) => Padding(
-    padding: const EdgeInsets.fromLTRB(8, 0, 8, 7),
-    child: Text(text, style: TextStyle(color: p.secondary, fontSize: 11)),
-  );
-
-  Widget _statusDot(Color color) => DecoratedBox(
-    decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-    child: const SizedBox(width: 6, height: 6),
-  );
-
-  Widget _toolbar(
-    WorkspaceColors p,
-    DesktopSnapshot? snapshot,
-    bool compact,
-    bool canExpand,
-  ) {
-    final source =
-        snapshot?.summary.name ?? _indexedDevice?.model ?? _chosen?.model;
-    return Container(
-      height: 52,
-      padding: EdgeInsets.symmetric(horizontal: canExpand ? 16 : 8),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: p.line)),
-      ),
-      child: Row(
-        children: [
-          if (canExpand) ...[
-            IconButton(
-              tooltip: compact ? '展开侧栏' : '折叠侧栏',
-              onPressed: () => setState(() => _compactSidebar = !compact),
-              icon: const Icon(Icons.view_sidebar_outlined, size: 18),
-            ),
-            const SizedBox(width: 6),
-          ],
-          Icon(
-            snapshot == null
-                ? Icons.phone_android_outlined
-                : Icons.layers_outlined,
-            color: p.secondary,
-            size: 15,
-          ),
-          const SizedBox(width: 7),
-          Expanded(
-            child: Tooltip(
-              message: source ?? 'Android 设备',
-              child: Text(
-                source ?? 'Android 设备',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: p.secondary, fontSize: 12),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          if (canExpand) ...[
-            TextButton.icon(
-              onPressed: () => unawaited(_cycle(forceDiscovery: true)),
-              icon: const Icon(Icons.refresh, size: 16),
-              label: const Text('刷新'),
-            ),
-            const SizedBox(width: 6),
-            Tooltip(
-              message: '快捷操作（Ctrl+K）',
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(foregroundColor: p.secondary),
-                onPressed: () => unawaited(_openQuickActions()),
-                icon: const Icon(Icons.keyboard_command_key, size: 15),
-                label: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Text('快捷操作'),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: p.line),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: const Text(
-                        'Ctrl K',
-                        style: TextStyle(fontSize: 10),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ] else ...[
-            IconButton(
-              onPressed: () => unawaited(_cycle(forceDiscovery: true)),
-              icon: const Icon(Icons.refresh, size: 17),
-              tooltip: '刷新',
-            ),
-            IconButton(
-              onPressed: () => unawaited(_openQuickActions()),
-              icon: const Icon(Icons.keyboard_command_key, size: 17),
-              tooltip: '快捷操作（Ctrl+K）',
-            ),
-          ],
-        ],
-      ),
+  Widget _appearanceControl(bool compact) {
+    if (compact) {
+      final current = _appearances.firstWhere(
+        (item) => item.$1 == widget.appearance,
+      );
+      final next =
+          _appearances[(_appearances.indexOf(current) + 1) %
+              _appearances.length];
+      return Center(
+        child: VfIconButton(
+          icon: current.$2,
+          size: 36,
+          tooltip: '${current.$3}，切换到${next.$3.substring(3)}',
+          onPressed: () => unawaited(widget.onAppearance(next.$1)),
+        ),
+      );
+    }
+    return VfSegmented<ThemeMode>(
+      value: widget.appearance,
+      options: _appearances,
+      onChanged: (mode) => unawaited(widget.onAppearance(mode)),
     );
   }
 
-  Widget _footer(
-    WorkspaceColors p,
+  /// Sync problem shown above the workspace while no device is online.
+  Widget _detailBanner(WorkspaceColors c) => Container(
+    key: const ValueKey('detail-banner'),
+    padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
+    decoration: BoxDecoration(
+      color: c.warningSurface,
+      border: Border(bottom: BorderSide(color: c.line)),
+    ),
+    child: Row(
+      children: [
+        Icon(Icons.info_outline, size: 15, color: c.warning),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            _detail!,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: VfText.caption(c.warning),
+          ),
+        ),
+        VfIconButton(
+          icon: Icons.close,
+          size: 24,
+          iconSize: 14,
+          tooltip: '关闭提示',
+          onPressed: () => setState(() => _detail = null),
+        ),
+      ],
+    ),
+  );
+
+  Widget _statusBar(
+    WorkspaceColors c,
     DesktopSnapshot? snapshot,
     DesktopIndex? index,
   ) {
@@ -1524,123 +1471,56 @@ class _DesktopHomeState extends State<_DesktopHome> {
         ? '上次同步的索引'
         : '等待设备';
     final time = snapshot?.summary.created ?? _lastUpdate;
+    final source =
+        snapshot?.summary.name ?? _indexedDevice?.model ?? _chosen?.model;
     return Container(
-      height: 30,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      height: 26,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
-        color: p.background,
-        border: Border(top: BorderSide(color: p.line)),
+        color: c.chrome,
+        border: Border(top: BorderSide(color: c.line)),
       ),
       child: Row(
         children: [
-          _statusDot(_online && snapshot == null ? p.success : p.secondary),
-          const SizedBox(width: 6),
+          VfStatusDot(_online && snapshot == null ? c.success : c.tertiary),
+          const SizedBox(width: 8),
           Expanded(
             child: Text(
-              status,
+              source == null ? status : '$source · $status',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: p.secondary, fontSize: 11),
+              style: VfText.caption(c.tertiary),
             ),
           ),
           if (index != null)
             Text(
               '${countLabel(index.length)} 项索引',
-              style: metricStyle.copyWith(color: p.secondary, fontSize: 11),
+              style: VfText.caption(c.tertiary),
             ),
           if (index != null && time != null) const SizedBox(width: 12),
           if (time != null)
-            Text(
-              timeLabel(time),
-              style: metricStyle.copyWith(color: p.secondary, fontSize: 11),
-            ),
+            Text(timeLabel(time), style: VfText.caption(c.tertiary)),
         ],
       ),
     );
   }
 }
 
-class _WorkspaceNavigationItem extends StatelessWidget {
-  const _WorkspaceNavigationItem({
-    super.key,
-    required this.label,
-    required this.icon,
-    required this.compact,
-    required this.selected,
-    required this.onPressed,
-    this.tooltip,
-    this.subdued = false,
-  });
-
-  final String label;
-  final IconData icon;
-  final bool compact;
-  final bool selected;
-  final bool subdued;
-  final String? tooltip;
-  final VoidCallback onPressed;
+/// 22px app mark: a dark rounded square with a folder glyph.
+class _AppMark extends StatelessWidget {
+  const _AppMark();
 
   @override
   Widget build(BuildContext context) {
-    final p = WorkspaceColors.of(context);
-    final highlighted = selected && !subdued;
-    final foreground = highlighted ? p.scheme.onSecondaryContainer : p.ink;
-    return Tooltip(
-      message: tooltip ?? label,
-      excludeFromSemantics: true,
-      child: Semantics(
-        label: compact ? label : null,
-        selected: selected,
-        child: SizedBox(
-          height: 34,
-          child: TextButton(
-            onPressed: onPressed,
-            style:
-                TextButton.styleFrom(
-                  alignment: compact ? Alignment.center : Alignment.centerLeft,
-                  padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 8),
-                  backgroundColor: highlighted
-                      ? p.selection
-                      : selected
-                      ? p.hover
-                      : null,
-                  foregroundColor: foreground,
-                  textStyle: TextStyle(
-                    fontSize: 13,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  ),
-                ).copyWith(
-                  side: WidgetStateProperty.resolveWith(
-                    (states) => BorderSide(
-                      color: states.contains(WidgetState.focused)
-                          ? p.teal
-                          : Colors.transparent,
-                    ),
-                  ),
-                ),
-            child: Row(
-              mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
-              children: [
-                Icon(
-                  icon,
-                  color: highlighted ? foreground : p.secondary,
-                  size: 17,
-                ),
-                if (!compact) ...[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
+    final c = WorkspaceColors.of(context);
+    return Container(
+      width: 22,
+      height: 22,
+      decoration: BoxDecoration(
+        color: c.interactive,
+        borderRadius: BorderRadius.circular(6),
       ),
+      child: Icon(Icons.folder_open_rounded, size: 14, color: c.onInteractive),
     );
   }
 }

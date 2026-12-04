@@ -1,7 +1,7 @@
 name: viewfile_desktop
 description: Android 文件索引与快照的 Windows 客户端
 publish_to: none
-version: 1.4.0+5
+version: 1.5.0+6
 
 environment:
   sdk: ^3.11.4
@@ -20,3 +20,19 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  # Inter covers Latin and digits; Noto Sans SC (variable, SIL OFL 1.1) is the
+  # CJK fallback. Its weight is driven through FontVariation, see ui/design.dart.
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
+    - family: Noto Sans SC
+      fonts:
+        - asset: assets/fonts/NotoSansSC-VF.ttf

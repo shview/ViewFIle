@@ -198,13 +198,9 @@ class DesktopSnapshotStore {
       try {
         final first = await _lines(entity.path).first;
         summaries.add(_summary(entity.path, _object(jsonDecode(first))));
-      } on FormatException {
-        continue;
-      } on IOException {
-        continue;
-      } on StateError {
-        continue;
-      } on TypeError {
+      } catch (_) {
+        // An empty, truncated or foreign file must not hide the other
+        // snapshots. A cut-off gzip stream fails outside the typed errors.
         continue;
       }
     }

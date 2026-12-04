@@ -147,6 +147,10 @@ class DesktopSync {
       return DesktopUpdate('error', _index, '读取手机索引失败。$error');
     } on StateError catch (error) {
       return DesktopUpdate('error', _index, error.message);
+    } catch (error) {
+      // A gzip stream cut off mid-transfer, by an unplugged cable or a
+      // killed phone app, fails with a native error none of the above match.
+      return DesktopUpdate('error', _index, '读取手机索引失败。$error');
     }
   }
 

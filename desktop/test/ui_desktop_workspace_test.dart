@@ -9,6 +9,7 @@ import 'package:viewfile_desktop/core/viewfile_core.dart';
 import 'package:viewfile_desktop/main.dart';
 import 'package:viewfile_desktop/ui/design.dart';
 import 'package:viewfile_desktop/ui/file_workspace.dart';
+import 'package:viewfile_desktop/ui/kit.dart';
 
 class _Store extends DesktopSnapshotStore {
   _Store([String directory = '.']) : super(directory: directory);
@@ -78,7 +79,7 @@ void main() {
     final adb = _PendingDiscovery();
     await tester.pumpWidget(ViewFileApp(adb: adb, store: _Store()));
     expect(adb.calls, 1);
-    await tester.tap(find.text('刷新'));
+    await tester.tap(find.byTooltip('刷新'));
     expect(adb.calls, 1);
     adb.first.complete([]);
     await tester.pump();
@@ -99,12 +100,12 @@ void main() {
     );
     final sidebar = find.byKey(const ValueKey('workspace-sidebar'));
     final snapshots = find.byKey(const ValueKey('workspace-2'));
-    expect(tester.getSize(sidebar).width, 62);
+    expect(tester.getSize(sidebar).width, 56);
     final scheme = Theme.of(tester.element(sidebar)).colorScheme;
     expect(scheme.brightness, Brightness.dark);
     await tester.tap(find.byTooltip('展开侧栏'));
     await tester.pumpAndSettle();
-    expect(tester.getSize(sidebar).width, 208);
+    expect(tester.getSize(sidebar).width, 224);
     await tester.tap(snapshots);
     await tester.pumpAndSettle();
     expect(
@@ -118,12 +119,11 @@ void main() {
     );
     await tester.tap(find.byTooltip('折叠侧栏'));
     await tester.pumpAndSettle();
-    expect(tester.getSize(sidebar).width, 62);
-    await tester.tap(find.byTooltip('外观'));
+    expect(tester.getSize(sidebar).width, 56);
+    await tester.tap(find.byTooltip('展开侧栏'));
     await tester.pumpAndSettle();
-    await tester.tap(
-      find.widgetWithText(CheckedPopupMenuItem<ThemeMode>, '浅色'),
-    );
+    await tester.tap(find.byTooltip('外观：浅色'));
+    await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     expect(store.mode, 'light');
     expect(
@@ -176,7 +176,8 @@ void main() {
     expect(pin, findsOneWidget);
     await tester.tap(pin);
     await tester.pumpAndSettle();
-    expect(index.requests.last.$1.folderId, 2);
+    // Browsing is drawn from the index directly; no search request is needed.
+    expect(tester.widget<FileWorkspace>(find.byType(FileWorkspace)).folder, 2);
 
     final pinText = find.descendant(of: pin, matching: find.text('下载'));
     final pinFocus = Focus.of(tester.element(pinText));
@@ -224,7 +225,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byType(SearchBar), findsOneWidget);
+    expect(find.byType(VfSearchField), findsOneWidget);
     await tester.tap(find.text('筛选'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('按名称匹配'));
@@ -233,10 +234,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('区分大小写'));
     await tester.pumpAndSettle();
-    final search = find.byWidgetPredicate(
-      (element) =>
-          element is TextField && element.decoration?.hintText == '搜索文件…',
-    );
+    final search = find.descendant(
+          of: find.byType(VfSearchField),
+          matching: find.byType(TextField),
+        );
     await tester.enterText(search, 'ext:jpg >1mb');
     await tester.pump(const Duration(milliseconds: 180));
     await tester.pumpAndSettle();
@@ -246,7 +247,7 @@ void main() {
     expect(index.requests.last.$1.caseSensitive, isTrue);
     expect(index.requests.last.$2, 200);
     expect(find.text('示例图像.jpg'), findsOneWidget);
-    expect(WorkspaceColors.of(tester.element(search)).dark, isTrue);
+    expect(WorkspaceColors.of(tester.element(search)).isDark, isTrue);
     expect(tester.takeException(), isNull);
   });
 }

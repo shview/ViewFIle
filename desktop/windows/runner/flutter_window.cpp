@@ -1,8 +1,47 @@
 #include "flutter_window.h"
 
+#include <dwmapi.h>
+#include <flutter/method_call.h>
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
+
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
+namespace {
+
+// 0xAARRGGBB as sent by Dart, to the BGR order the Win32 APIs expect.
+COLORREF ToColorRef(const int32_t argb) {
+  return RGB((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
+}
+
+std::optional<int32_t> ReadInt(const flutter::EncodableMap& arguments,
+                               const char* key) {
+  const auto found = arguments.find(flutter::EncodableValue(key));
+  if (found == arguments.end()) {
+    return std::nullopt;
+  }
+  if (const auto* value = std::get_if<int32_t>(&found->second)) {
+    return *value;
+  }
+  if (const auto* value = std::get_if<int64_t>(&found->second)) {
+    return static_cast<int32_t>(*value);
+  }
+  if (const auto* value = std::get_if<double>(&found->second)) {
+    return static_cast<int32_t>(*value);
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -27,6 +66,38 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "viewfile/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() != "setTitleBarTheme") {
+          result->NotImplemented();
+          return;
+        }
+        const auto* const arguments =
+            std::get_if<flutter::EncodableMap>(call.arguments());
+        const auto dark =
+            arguments ? ReadInt(*arguments, "dark") : std::nullopt;
+        const auto caption =
+            arguments ? ReadInt(*arguments, "background") : std::nullopt;
+        const auto text =
+            arguments ? ReadInt(*arguments, "foreground") : std::nullopt;
+        if (!dark || !caption || !text) {
+          result->Error("Bad arguments",
+                        "setTitleBarTheme needs dark, background and "
+                        "foreground integers.");
+          return;
+        }
+        title_bar_theme_ = TitleBarTheme{*dark != 0, ToColorRef(*caption),
+                                         ToColorRef(*text)};
+        UpdateTheme(GetHandle());
+        result->Success();
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -41,10 +112,27 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+    window_channel_ = nullptr;
     flutter_controller_ = nullptr;
   }
 
   Win32Window::OnDestroy();
+}
+
+void FlutterWindow::UpdateTheme(HWND const window) {
+  if (!title_bar_theme_) {
+    Win32Window::UpdateTheme(window);
+    return;
+  }
+  // Immersive dark mode also drives the caption button glyphs on Windows 10,
+  // where the two colour attributes below are not understood and are ignored.
+  const BOOL dark_mode = title_bar_theme_->dark ? TRUE : FALSE;
+  DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode,
+                        sizeof(dark_mode));
+  COLORREF caption = title_bar_theme_->caption;
+  COLORREF text = title_bar_theme_->text;
+  DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+  DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &text, sizeof(text));
 }
 
 LRESULT

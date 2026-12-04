@@ -389,7 +389,13 @@ class DesktopAdb {
         parent = _parent(parent);
       }
       if (!covered) {
-        rows.add('rm ${entry.directory ? '-r ' : ''}${_quote(path)}');
+        // An entry that is already gone counts as deleted; set -e would
+        // otherwise stop here and leave the rest of the batch untouched.
+        final quoted = _quote(path);
+        rows.add(
+          'rm ${entry.directory ? '-r ' : ''}$quoted 2>/dev/null || '
+          '[ ! -e $quoted ] || exit 17',
+        );
       }
     }
     for (final part in _shellBatches(rows)) {

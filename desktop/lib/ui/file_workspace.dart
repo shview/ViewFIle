@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -8,6 +9,7 @@ import '../core/locations.dart';
 import '../core/viewfile_core.dart';
 import 'csv_export_dialog.dart';
 import 'design.dart';
+import 'kit.dart';
 
 class FileWorkspace extends StatefulWidget {
   const FileWorkspace({
@@ -51,9 +53,23 @@ class FileWorkspace extends StatefulWidget {
 
 enum _ResultAction { parent, copy, analyze, searchHere, pin }
 
+/// One visible row of the folder tree. [share] is the row's share of its
+/// parent's size, drawn as a faint bar behind the size.
+typedef _TreeRow = ({
+  int depth,
+  bool expandable,
+  bool expanded,
+  int? total,
+  double share,
+});
+
 class FileWorkspaceState extends State<FileWorkspace> {
   static const _detailsDockWidth = 795.0;
-  static const _fileRowHeight = 34.0;
+  static const _rowHeight = 32.0;
+  static const _detailsWidth = 280.0;
+  static const _timeWidth = 124.0;
+  static const _sizeWidth = 84.0;
+  static const _shareWidth = 68.0;
 
   static Map<ShortcutActivator, VoidCallback> navigationShortcuts(
     ValueGetter<FileWorkspaceState?> workspace,
@@ -71,12 +87,6 @@ class FileWorkspaceState extends State<FileWorkspace> {
   };
 
   WorkspaceColors get p => WorkspaceColors.of(context);
-  ButtonStyle get _toolButtonStyle => IconButton.styleFrom(
-    minimumSize: const Size.square(32),
-    fixedSize: const Size.square(32),
-    padding: EdgeInsets.zero,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
-  );
   final _query = TextEditingController();
   final _size = TextEditingController();
   final _maximumSize = TextEditingController();
@@ -93,6 +103,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
   String? _pathError;
   final _results = <DesktopEntry>[];
   final _selected = <int>{};
+  (int id, DateTime at)? _lastClick;
   final _scroll = ScrollController();
   Timer? _debounce;
   Timer? _revisionRefresh;
@@ -110,7 +121,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
   var _type = 'all';
   var _sort = 'name';
   var _advanced = false;
-  var _showDetails = true;
+  var _showDetails = false;
   var _pageLoading = false;
   var _hasMore = false;
   int _total = 0;
@@ -122,6 +133,14 @@ class FileWorkspaceState extends State<FileWorkspace> {
   var _exportBusy = false;
   String? _error;
   List<DesktopBookmark> _bookmarks = [];
+
+  // Tree browsing: a folder's children stay collapsed until its chevron is
+  // opened. [_tree] is aligned with [_results] and is null for search hits.
+  final _expanded = <int, Set<int>>{};
+  List<_TreeRow>? _tree;
+  var _totals = const <int, ({int total, int files})>{};
+  int _viewTotal = 0;
+  Timer? _totalsTimer;
 
   DesktopIndex get _index => widget.index;
   Object get _navigationScope => switch (widget.source) {
@@ -181,11 +200,19 @@ class FileWorkspaceState extends State<FileWorkspace> {
     if (!widget.enabled) _revisionRefresh?.cancel();
     if (oldWidget.source != widget.source ||
         oldWidget.folder != widget.folder) {
+      if (oldWidget.source != widget.source) {
+        // Expansion state and folder sizes belong to one index.
+        _expanded.clear();
+        _totals = const {};
+        _viewTotal = 0;
+      }
+      _totalsTimer?.cancel();
       _observeLocation(restore: oldWidget.source != widget.source);
       _editingPath = false;
       _pathError = null;
       _selected.clear();
       _results.clear();
+      _tree = null;
       _total = 0;
       _activeSearch = null;
       _lastPicked = null;
@@ -194,7 +221,11 @@ class FileWorkspaceState extends State<FileWorkspace> {
       if (widget.enabled) unawaited(_search(clear: true));
     } else if (oldWidget.revision != widget.revision || !oldWidget.enabled) {
       _selected.removeWhere((id) => !_index.entries.containsKey(id));
-      _results.removeWhere((row) => !_index.entries.containsKey(row.id));
+      if (_tree != null) {
+        _tree = _treeRows();
+      } else {
+        _results.removeWhere((row) => !_index.entries.containsKey(row.id));
+      }
       if (widget.enabled) _queueRevisionRefresh();
     }
   }
@@ -216,6 +247,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
   void dispose() {
     _debounce?.cancel();
     _revisionRefresh?.cancel();
+    _totalsTimer?.cancel();
     _query.dispose();
     _size.dispose();
     _maximumSize.dispose();
@@ -490,9 +522,18 @@ class FileWorkspaceState extends State<FileWorkspace> {
       target: _target,
       sort: _sort,
     );
-    _activeSearch = null;
+    // Without a query the open folder is browsed as a tree: its direct
+    // children, and those of every folder expanded below it.
+    final tree = isFilter ? null : _treeRows();
+    // The listing request stays active in the tree too: "导出 CSV" exports it.
+    _activeSearch = tree != null ? search : null;
     setState(() {
-      _loading = true;
+      _tree = tree;
+      if (tree != null) {
+        _total = _results.length;
+        _hasMore = false;
+      }
+      _loading = tree == null;
       _pageLoading = false;
       _error = null;
       if (clear) {
@@ -501,6 +542,10 @@ class FileWorkspaceState extends State<FileWorkspace> {
       }
     });
     if (clear && _scroll.hasClients) _scroll.jumpTo(0);
+    if (tree != null) {
+      _scheduleTreeTotals();
+      return;
+    }
     try {
       final firstPageSize = clear ? 200 : _results.length.clamp(200, 1000);
       final page = await _index.searchPage(search, limit: firstPageSize);
@@ -572,6 +617,135 @@ class FileWorkspaceState extends State<FileWorkspace> {
     }
   }
 
+  /// Visible rows of the folder tree in display order: the open folder's
+  /// children, then those of every folder expanded below it. Also refills
+  /// [_results], so every selection and menu keeps working on the tree.
+  List<_TreeRow> _treeRows() {
+    final tree = <_TreeRow>[];
+    final open = _expanded[widget.folder] ?? const <int>{};
+    _results.clear();
+    void visit(int folder, int depth, int parentTotal) {
+      final children = [
+        for (final entry in _index.childrenOf(folder))
+          if (_showHidden || !entry.name.startsWith('.')) entry,
+      ]..sort(_treeCompare);
+      for (final entry in children) {
+        final total = entry.isDirectory ? _totals[entry.id]?.total : null;
+        final bytes = entry.isDirectory ? (total ?? 0) : entry.size;
+        tree.add((
+          depth: depth,
+          expandable:
+              entry.isDirectory && _index.childrenOf(entry.id).isNotEmpty,
+          expanded: open.contains(entry.id),
+          total: total,
+          share: parentTotal <= 0 ? 0 : (bytes / parentTotal).clamp(0.0, 1.0),
+        ));
+        _results.add(entry);
+        if (entry.isDirectory && open.contains(entry.id)) {
+          visit(entry.id, depth + 1, total ?? 0);
+        }
+      }
+    }
+
+    visit(widget.folder, 0, _viewTotal);
+    return tree;
+  }
+
+  /// Folders first, then the chosen column, like the search worker's listing.
+  int _treeCompare(DesktopEntry a, DesktopEntry b) {
+    if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+    final descending = _descending ?? (_sort == 'size' || _sort == 'time');
+    final value = switch (_sort) {
+      'time' => a.mtimeMs.compareTo(b.mtimeMs),
+      'size' => _treeBytes(a).compareTo(_treeBytes(b)),
+      _ => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    };
+    if (value != 0) return descending ? -value : value;
+    return descending ? b.id.compareTo(a.id) : a.id.compareTo(b.id);
+  }
+
+  int _treeBytes(DesktopEntry entry) =>
+      entry.isDirectory ? _totals[entry.id]?.total ?? 0 : entry.size;
+
+  /// In the tree, siblings share a path prefix, so sorting by path is by name.
+  String get _viewSort => _tree != null && _sort == 'path' ? 'name' : _sort;
+
+  void _scheduleTreeTotals() {
+    _totalsTimer?.cancel();
+    _totalsTimer = Timer(const Duration(milliseconds: 250), () {
+      if (mounted) unawaited(_loadTreeTotals());
+    });
+  }
+
+  /// Folder sizes come from the index's space totals, which walk the whole
+  /// index once per revision, so they arrive after the rows are on screen.
+  Future<void> _loadTreeTotals() async {
+    final index = _index;
+    final request = _request;
+    final totals = <int, ({int total, int files})>{};
+    final parents = <int>{widget.folder, ...?_expanded[widget.folder]};
+    try {
+      var viewTotal = _viewTotal;
+      for (final parent in parents) {
+        final space = await index.space(parent);
+        if (parent == widget.folder) viewTotal = space.total;
+        for (final row in space.children) {
+          totals[row.entry.id] = (total: row.total, files: row.files);
+        }
+      }
+      if (!mounted || request != _request || !identical(index, _index)) return;
+      setState(() {
+        _totals = totals;
+        _viewTotal = viewTotal;
+        if (_tree != null) {
+          _tree = _treeRows();
+          _total = _results.length;
+        }
+      });
+    } on StateError {
+      // The index moved during the walk; the queued refresh will redo it.
+      if (mounted && request == _request) _queueRevisionRefresh();
+    }
+  }
+
+  void _toggleExpanded(DesktopEntry folder, {required bool expand}) {
+    final open = _expanded.putIfAbsent(widget.folder, () => <int>{});
+    if (expand ? !open.add(folder.id) : !open.remove(folder.id)) return;
+    setState(() {
+      if (_tree != null) {
+        _tree = _treeRows();
+        _total = _results.length;
+      }
+    });
+    _scheduleTreeTotals();
+  }
+
+  bool _isOpen(DesktopEntry entry) =>
+      _expanded[widget.folder]?.contains(entry.id) ?? false;
+
+  DesktopEntry? get _focusedEntry =>
+      _focusedResult == null ? null : _index.entries[_focusedResult];
+
+  /// Left folds the focused folder; right unfolds it or steps onto its child.
+  void _collapseFocused() {
+    final row = _focusedEntry;
+    if (row != null && row.isDirectory && _isOpen(row)) {
+      _toggleExpanded(row, expand: false);
+    }
+  }
+
+  void _expandFocused() {
+    final row = _focusedEntry;
+    final position = row == null ? -1 : _results.indexOf(row);
+    final tree = position < 0 ? null : _tree?[position];
+    if (row == null || tree == null || !tree.expandable) return;
+    if (!tree.expanded) {
+      _toggleExpanded(row, expand: true);
+    } else {
+      FocusManager.instance.primaryFocus?.nextFocus();
+    }
+  }
+
   Future<void> _loadBookmarks() async {
     try {
       final bookmarks = await widget.store.loadBookmarks();
@@ -637,9 +811,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
 
   void _note(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    VfToastHost.show(context, message);
   }
 
   Future<void> _saveBookmark() async {
@@ -717,6 +889,37 @@ class FileWorkspaceState extends State<FileWorkspace> {
     if (!_selected.remove(row.id)) _selected.add(row.id);
     _lastPicked = row.id;
   });
+
+  /// One click selects; a second click on the same row within the double-click
+  /// time opens it. Detecting that here rather than with an on-double-tap
+  /// handler keeps single clicks immediate, and stops a quick double click on
+  /// a checkbox or chevron from opening the row underneath.
+  void _clickRow(
+    DesktopEntry row,
+    int position,
+    VoidCallback open,
+    FocusNode node,
+  ) {
+    // Focus follows the click, so the arrow keys continue from this row.
+    node.requestFocus();
+    if (HardwareKeyboard.instance.isControlPressed) {
+      _lastClick = null;
+      _pick(row, position);
+      return;
+    }
+    final now = DateTime.now();
+    final previous = _lastClick;
+    final twice =
+        previous != null &&
+        previous.$1 == row.id &&
+        now.difference(previous.$2) < kDoubleTapTimeout;
+    _lastClick = twice ? null : (row.id, now);
+    if (twice) {
+      open();
+    } else {
+      _pick(row, position);
+    }
+  }
 
   void _pick(DesktopEntry row, int position) {
     final keyboard = HardwareKeyboard.instance;
@@ -884,15 +1087,15 @@ class FileWorkspaceState extends State<FileWorkspace> {
     String? shortcut,
   }) => PopupMenuItem(
     value: action,
-    height: 36,
+    height: 34,
     child: Row(
       children: [
         Icon(icon, size: 16, color: p.secondary),
-        const SizedBox(width: 9),
+        const SizedBox(width: 10),
         Expanded(child: Text(label)),
         if (shortcut != null) ...[
           const SizedBox(width: 18),
-          Text(shortcut, style: TextStyle(color: p.secondary, fontSize: 11)),
+          Text(shortcut, style: VfText.micro(p.tertiary)),
         ],
       ],
     ),
@@ -907,7 +1110,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
     if (_working || widget.device?.serial != device.serial) return;
     setState(() => _working = true);
     try {
-      await call(device);
+      await DesktopActivity.instance.run(() => call(device));
       _note(success);
       if (mounted) setState(() => _selected.clear());
     } catch (error) {
@@ -1082,18 +1285,8 @@ class FileWorkspaceState extends State<FileWorkspace> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        SelectableText(
-                          syntax,
-                          style: TextStyle(
-                            fontFamily: 'Consolas',
-                            fontSize: 12,
-                            color: p.teal,
-                          ),
-                        ),
-                        Text(
-                          explanation,
-                          style: TextStyle(fontSize: 11, color: p.secondary),
-                        ),
+                        SelectableText(syntax, style: VfText.body(p.ink)),
+                        Text(explanation, style: VfText.caption(p.secondary)),
                       ],
                     ),
                   ),
@@ -1161,369 +1354,61 @@ class FileWorkspaceState extends State<FileWorkspace> {
     'archive': '压缩包',
   };
 
-  @override
-  Widget build(BuildContext context) {
-    if (!widget.enabled) return const SizedBox.shrink();
-    final chosen = _chosen;
-    final canWrite = widget.device != null && !_working;
-    final canAct =
-        canWrite &&
-        chosen.isNotEmpty &&
-        chosen.every((item) => DesktopAdb.canWrite(_index.pathOf(item.id)));
-    final folderPath = _index.pathOf(widget.folder);
-    final canPush =
-        canWrite &&
-        (folderPath == '/storage/emulated/0' ||
-            DesktopAdb.canWrite(folderPath));
+  /// Mirrors the "is this a query" test in [_search]: a query or any filter
+  /// turns the folder listing into results that can span several folders.
+  bool get _filtering =>
+      _query.text.trim().isNotEmpty ||
+      _minimum > 0 ||
+      _maximum != null ||
+      _type != 'all' ||
+      _category != null ||
+      _fromMs != null ||
+      _beforeMs != null;
 
-    return CallbackShortcuts(
-      bindings: {
-        ...navigationShortcuts(() => this),
-        if (_editingPath)
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            _closePath();
-            _resultsFocus.requestFocus();
-          },
-        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
-          _closePath();
-          _searchFocus.requestFocus();
-        },
-        const SingleActivator(LogicalKeyboardKey.f2): () {
-          if (canAct && !_editingPath) unawaited(_rename());
-        },
-        if (canAct && !_editingPath)
-          const SingleActivator(LogicalKeyboardKey.delete): () {
-            if (_resultsFocus.hasFocus) unawaited(_delete());
-          },
-      },
-      child: Focus(
-        autofocus: true,
-        skipTraversal: true,
-        child: FocusTraversalGroup(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _heading(),
-              const SizedBox(height: 14),
-              _folderToolbar(canPush),
-              if (_pathError case final error?)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(9, 4, 9, 0),
-                  child: Semantics(
-                    liveRegion: true,
-                    child: Text(
-                      error,
-                      style: TextStyle(color: p.danger, fontSize: 12),
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 8),
-              _searchToolbar(),
-              if (_advanced) ...[const SizedBox(height: 6), _filterPanel()],
-              const SizedBox(height: 12),
-              Expanded(
-                child: LayoutBuilder(
-                  builder: (context, limits) {
-                    final dock =
-                        _showDetails && limits.maxWidth >= _detailsDockWidth;
-                    return Material(
-                      clipBehavior: Clip.antiAlias,
-                      color: p.surface,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        side: BorderSide(color: p.line),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Expanded(
-                            child: CallbackShortcuts(
-                              bindings: {
-                                const SingleActivator(
-                                  LogicalKeyboardKey.f10,
-                                  shift: true,
-                                ): _showKeyboardResultMenu,
-                                const SingleActivator(
-                                  LogicalKeyboardKey.contextMenu,
-                                ): _showKeyboardResultMenu,
-                                const SingleActivator(
-                                  LogicalKeyboardKey.enter,
-                                  control: true,
-                                ): _openParent,
-                                const SingleActivator(
-                                  LogicalKeyboardKey.keyC,
-                                  control: true,
-                                  shift: true,
-                                ): () {
-                                  if (_selected.isNotEmpty) {
-                                    unawaited(_copyPaths());
-                                  }
-                                },
-                              },
-                              child: Focus(
-                                focusNode: _resultsFocus,
-                                skipTraversal: true,
-                                child: _table(chosen, canAct),
-                              ),
-                            ),
-                          ),
-                          if (dock)
-                            SizedBox(
-                              width: 236,
-                              child: _inspector(
-                                chosen,
-                                canAct,
-                                docked: true,
-                                onClose: () =>
-                                    setState(() => _showDetails = false),
-                              ),
-                            ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _heading() => Row(
-    children: [
-      Expanded(
-        child: Text(
-          '文件搜索',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-            fontWeight: FontWeight.w600,
-            color: p.ink,
-          ),
-        ),
-      ),
-      Tooltip(
-        message: '导出结果为 CSV',
-        child: OutlinedButton.icon(
-          onPressed: _canExport ? _exportResults : null,
-          icon: const Icon(Icons.download_outlined, size: 16),
-          label: const Text('导出 CSV'),
-        ),
-      ),
-    ],
-  );
-
-  Widget _folderToolbar(bool canPush) {
-    final names = _trail;
-    final shortcuts = <(int, String)>[
-      (0, '设备根目录'),
-      for (final (path, label) in [
-        ('/storage/emulated/0', '内部存储'),
-        ('/storage/emulated/0/Download', '下载'),
-        ('/storage/emulated/0/DCIM', '相机'),
-        ('/storage/emulated/0/Documents', '文档'),
-      ])
-        if (_index.idOfPath(path) case final found?) (found, label),
-    ];
-    return Row(
-      children: [
-        IconButton(
-          style: _toolButtonStyle,
-          icon: const Icon(Icons.arrow_back_rounded, size: 17),
-          tooltip: '后退（Alt+←）',
-          onPressed: _history.adjacent(-1, _directoryId) == null
-              ? null
-              : () => _moveInHistory(-1),
-        ),
-        IconButton(
-          style: _toolButtonStyle,
-          icon: const Icon(Icons.arrow_forward_rounded, size: 17),
-          tooltip: '前进（Alt+→）',
-          onPressed: _history.adjacent(1, _directoryId) == null
-              ? null
-              : () => _moveInHistory(1),
-        ),
-        IconButton(
-          style: _toolButtonStyle,
-          icon: const Icon(Icons.arrow_upward_rounded, size: 17),
-          tooltip: '上级目录（Alt+↑）',
-          onPressed: names.length < 2 ? null : _goUp,
-        ),
-        PopupMenuButton<int>(
-          style: _toolButtonStyle,
-          tooltip: '跳转常用位置',
-          onSelected: widget.onFolderChanged,
-          itemBuilder: (context) => [
-            for (final (id, label) in shortcuts)
-              PopupMenuItem(value: id, child: Text(label)),
-          ],
-          icon: const Icon(Icons.folder_outlined, size: 17),
-        ),
-        const SizedBox(width: 3),
-        Expanded(
-          child: _editingPath
-              ? SizedBox(
-                  height: 32,
-                  child: TextField(
-                    key: const ValueKey('desktop-path-editor'),
-                    controller: _path,
-                    focusNode: _pathFocus,
-                    textInputAction: TextInputAction.go,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    style: const TextStyle(fontSize: 12),
-                    decoration: InputDecoration(
-                      hintText: 'Android 绝对路径',
-                      suffixIcon: IconButton(
-                        icon: const Icon(Icons.arrow_forward_rounded, size: 15),
-                        tooltip: '转到路径（Enter）',
-                        onPressed: () => _jumpToPath(_path.text),
-                      ),
-                      suffixIconConstraints: const BoxConstraints(
-                        minWidth: 34,
-                        maxHeight: 30,
-                      ),
-                    ),
-                    onChanged: (_) {
-                      if (_pathError != null) setState(() => _pathError = null);
-                    },
-                    onSubmitted: _jumpToPath,
-                  ),
-                )
-              : Container(
-                  height: 32,
-                  decoration: BoxDecoration(
-                    color: p.surface,
-                    border: Border.all(color: p.line),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: BreadcrumbStrip(
-                          child: Row(
-                            children: [
-                              for (final id in names) ...[
-                                if (id != 0)
-                                  Icon(
-                                    Icons.chevron_right,
-                                    color: p.secondary,
-                                    size: 13,
-                                  ),
-                                TextButton(
-                                  onPressed: id == widget.folder
-                                      ? _editPath
-                                      : () => widget.onFolderChanged(id),
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 170,
-                                    ),
-                                    child: Text(
-                                      id == 0 ? '设备' : _index.entries[id]!.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: id == widget.folder
-                                            ? p.ink
-                                            : p.secondary,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        style: _toolButtonStyle,
-                        tooltip: '编辑路径（Ctrl+L）',
-                        icon: const Icon(Icons.edit_outlined, size: 15),
-                        onPressed: _editPath,
-                      ),
-                    ],
-                  ),
-                ),
-        ),
-        const SizedBox(width: 7),
-        _pinnedMenu(),
-        IconButton(
-          style: _toolButtonStyle,
-          onPressed: () => widget.onSpace(widget.folder),
-          icon: const Icon(Icons.grid_view_outlined, size: 17),
-          tooltip: '分析当前目录空间',
-        ),
-        IconButton(
-          style: _toolButtonStyle,
-          onPressed: canPush ? _push : null,
-          icon: const Icon(Icons.file_upload_outlined, size: 18),
-          tooltip: '上传文件到当前目录',
-        ),
-      ],
-    );
-  }
-
-  Widget _pinnedMenu() {
+  /// Pin actions for the open folder, followed by every pinned folder.
+  List<Widget> _pinnedMenuItems() {
     final source = widget.source;
     final current = _index.pathOf(widget.folder);
-    return PopupMenuButton<(Object, String)>(
-      style: _toolButtonStyle,
-      tooltip: '固定目录',
-      icon: Icon(
-        Icons.push_pin_outlined,
-        size: 17,
-        color: _pinnedPaths.contains(current) ? p.teal : p.secondary,
-      ),
-      onSelected: (choice) {
-        if (choice.$1 != widget.source) return;
-        switch (choice.$2) {
-          case final command when command.startsWith('@toggle'):
-            final path = command.substring('@toggle'.length);
-            final pinned = _pinnedPaths.contains(path);
-            if (pinned || _directoryId(path) != null) {
-              unawaited(_setPinned(path, !pinned));
-            }
-          case '@manage':
-            unawaited(_managePins());
-          default:
-            final target = _directoryId(choice.$2);
-            if (target != null) _browseFolder(target);
+    final pinned = _pinnedPaths.contains(current);
+    // A menu can outlive the index it was built for; drop those requests.
+    void run(VoidCallback action) {
+      if (mounted && widget.source == source) action();
+    }
+
+    void select(String command) {
+      if (command.startsWith('@toggle')) {
+        final path = command.substring('@toggle'.length);
+        final wasPinned = _pinnedPaths.contains(path);
+        if (wasPinned || _directoryId(path) != null) {
+          run(() => unawaited(_setPinned(path, !wasPinned)));
         }
-      },
-      itemBuilder: (context) => [
-        PopupMenuItem(
-          value: (source, '@toggle$current'),
-          enabled: !_pinWritePending,
-          height: 36,
-          child: Text(_pinnedPaths.contains(current) ? '取消固定当前目录' : '固定当前目录'),
-        ),
-        if (_pinnedPaths.isNotEmpty) ...[
-          const PopupMenuDivider(),
-          for (final path in _pinnedPaths)
-            PopupMenuItem(
-              value: (source, path),
-              enabled: _directoryId(path) != null,
-              height: 36,
-              child: Tooltip(
-                message: path,
-                child: Text(
-                  path == '/' ? '设备根目录' : path,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ),
-          const PopupMenuDivider(),
-          PopupMenuItem(
-            value: (source, '@manage'),
-            height: 36,
-            child: const Text('管理固定目录'),
+      } else if (command == '@manage') {
+        run(() => unawaited(_managePins()));
+      } else {
+        final target = _directoryId(command);
+        if (target != null) run(() => _browseFolder(target));
+      }
+    }
+
+    return [
+      VfMenuItem<String>(
+        autofocus: true,
+        label: pinned ? '取消固定当前目录' : '固定当前目录',
+        enabled: !_pinWritePending,
+        onPressed: () => select('@toggle$current'),
+      ),
+      if (_pinnedPaths.isNotEmpty) ...[
+        const VfMenuDivider(),
+        for (final path in _pinnedPaths)
+          VfMenuItem<String>(
+            label: path == '/' ? '设备根目录' : path,
+            enabled: _directoryId(path) != null,
+            onPressed: () => select(path),
           ),
-        ],
+        const VfMenuDivider(),
+        VfMenuItem<String>(label: '管理固定目录', onPressed: () => select('@manage')),
       ],
-    );
+    ];
   }
 
   Future<void> _managePins() async {
@@ -1536,14 +1421,16 @@ class FileWorkspaceState extends State<FileWorkspace> {
           return AlertDialog(
             title: const Text('固定目录'),
             content: SizedBox(
-              width: 435,
-              height: 244,
+              width: 440,
+              height: 260,
               child: pins.isEmpty
                   ? const Center(child: Text('没有固定的目录'))
                   : ListView.builder(
                       itemCount: pins.length,
                       itemBuilder: (context, i) {
                         final path = pins[i];
+                        final missing =
+                            _pinScope == scope && _directoryId(path) == null;
                         return ListTile(
                           dense: true,
                           title: Text(
@@ -1551,20 +1438,19 @@ class FileWorkspaceState extends State<FileWorkspace> {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          subtitle:
-                              _pinScope == scope && _directoryId(path) == null
-                              ? const Text('当前索引未收录')
-                              : null,
-                          trailing: IconButton(
+                          subtitle: missing ? const Text('当前索引未收录') : null,
+                          trailing: VfIconButton(
                             tooltip: '取消固定',
-                            icon: const Icon(Icons.push_pin_outlined, size: 17),
+                            icon: Icons.push_pin_outlined,
                             onPressed: _pinWritePending || _pinScope != scope
                                 ? null
                                 : () async {
                                     final writing = _setPinned(path, false);
                                     setDialogState(() {});
                                     await writing;
-                                    if (context.mounted) setDialogState(() {});
+                                    if (context.mounted) {
+                                      setDialogState(() {});
+                                    }
                                   },
                           ),
                         );
@@ -1583,114 +1469,6 @@ class FileWorkspaceState extends State<FileWorkspace> {
     );
   }
 
-  Widget _searchToolbar() {
-    final label = Text(_filterCount == 0 ? '筛选' : '筛选 ($_filterCount)');
-    const filterIcon = Icon(Icons.tune, size: 18);
-    void toggleFilters() => setState(() => _advanced = !_advanced);
-    return Row(
-      children: [
-        Expanded(
-          child: SearchBar(
-            controller: _query,
-            focusNode: _searchFocus,
-            hintText: '搜索文件…',
-            leading: Icon(Icons.search, size: 17, color: p.secondary),
-            shape: WidgetStatePropertyAll(
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
-            ),
-            constraints: const BoxConstraints(minHeight: 38, maxHeight: 38),
-            backgroundColor: WidgetStatePropertyAll(p.raised),
-            elevation: const WidgetStatePropertyAll(0),
-            padding: const WidgetStatePropertyAll(
-              EdgeInsets.symmetric(horizontal: 10),
-            ),
-            side: WidgetStateProperty.resolveWith(
-              (states) => BorderSide(
-                color: states.contains(WidgetState.focused) ? p.teal : p.line,
-              ),
-            ),
-            trailing: [
-              ValueListenableBuilder<TextEditingValue>(
-                valueListenable: _query,
-                builder: (context, value, _) => value.text.isNotEmpty
-                    ? IconButton(
-                        style: _toolButtonStyle,
-                        icon: const Icon(Icons.close, size: 15),
-                        tooltip: '清空搜索',
-                        onPressed: () {
-                          _query.clear();
-                          _searchFocus.requestFocus();
-                          unawaited(_search(clear: true));
-                        },
-                      )
-                    : DecoratedBox(
-                        decoration: BoxDecoration(
-                          border: Border.all(color: p.line),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 2,
-                          ),
-                          child: Text(
-                            'Ctrl F',
-                            style: TextStyle(color: p.secondary, fontSize: 10),
-                          ),
-                        ),
-                      ),
-              ),
-            ],
-            onChanged: (_) => _scheduleSearch(),
-            onSubmitted: (_) => unawaited(_search(clear: true)),
-          ),
-        ),
-        const SizedBox(width: 7),
-        if (_advanced)
-          FilledButton.tonalIcon(
-            onPressed: toggleFilters,
-            icon: filterIcon,
-            label: label,
-          )
-        else
-          OutlinedButton.icon(
-            onPressed: toggleFilters,
-            icon: filterIcon,
-            label: label,
-          ),
-        const SizedBox(width: 5),
-        IconButton(
-          style: _toolButtonStyle,
-          onPressed: _searchHelp,
-          icon: const Icon(Icons.help_outline, size: 17),
-          tooltip: '搜索语法',
-        ),
-        PopupMenuButton<int>(
-          style: _toolButtonStyle,
-          tooltip: '搜索收藏',
-          icon: const Icon(Icons.bookmarks_outlined, size: 18),
-          onSelected: (i) {
-            if (i == -1) {
-              unawaited(_saveBookmark());
-            } else if (i == -2) {
-              unawaited(_manageBookmarks());
-            } else {
-              _useBookmark(_bookmarks[i]);
-            }
-          },
-          itemBuilder: (context) => [
-            const PopupMenuItem(value: -1, child: Text('收藏当前搜索')),
-            if (_bookmarks.isNotEmpty)
-              const PopupMenuItem(value: -2, child: Text('管理收藏')),
-            if (_bookmarks.isNotEmpty) const PopupMenuDivider(),
-            for (var i = 0; i < _bookmarks.length; i++)
-              PopupMenuItem(value: i, child: Text(_bookmarks[i].name)),
-          ],
-        ),
-      ],
-    );
-  }
-
   Future<void> _manageBookmarks() async {
     await showDialog<void>(
       context: context,
@@ -1698,8 +1476,8 @@ class FileWorkspaceState extends State<FileWorkspace> {
         builder: (context, dialogState) => AlertDialog(
           title: const Text('搜索收藏'),
           content: SizedBox(
-            width: 400,
-            height: 280,
+            width: 420,
+            height: 300,
             child: ListView.builder(
               itemCount: _bookmarks.length,
               itemBuilder: (context, i) {
@@ -1712,9 +1490,10 @@ class FileWorkspaceState extends State<FileWorkspace> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  trailing: IconButton(
+                  trailing: VfIconButton(
                     tooltip: '移除收藏',
-                    icon: const Icon(Icons.close, size: 16),
+                    icon: Icons.close,
+                    iconSize: 14,
                     onPressed: () async {
                       final next = _bookmarks
                           .where((item) => item.name != bookmark.name)
@@ -1739,314 +1518,6 @@ class FileWorkspaceState extends State<FileWorkspace> {
               onPressed: () => Navigator.pop(context),
               child: const Text('完成'),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _filterPanel() {
-    void apply(VoidCallback change) {
-      setState(change);
-      unawaited(_search(clear: true));
-    }
-
-    Widget dateControl(bool start) {
-      final date = _dateLabel(
-        start ? _fromMs : _beforeMs,
-        inclusiveEnd: !start,
-      );
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          OutlinedButton(
-            onPressed: () => _chooseDate(start),
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-            ),
-            child: Text(date ?? (start ? '开始日期' : '结束日期')),
-          ),
-          if (date != null)
-            IconButton(
-              tooltip: start ? '清除开始日期' : '清除结束日期',
-              icon: const Icon(Icons.close, size: 14),
-              onPressed: () => apply(() {
-                if (start) {
-                  _fromMs = null;
-                } else {
-                  _beforeMs = null;
-                }
-              }),
-            ),
-        ],
-      );
-    }
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(9, 7, 9, 7),
-      decoration: BoxDecoration(
-        color: p.stripe,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          _choice(
-            _global ? 'all' : 'current',
-            const {'current': '当前目录', 'all': '整个索引'},
-            (value) => apply(() => _global = value == 'all'),
-          ),
-          _choice(_target, const {
-            'name': '按名称匹配',
-            'path': '按路径匹配',
-          }, (value) => apply(() => _target = value)),
-          _choice(_type, const {
-            'all': '所有条目',
-            'file': '文件',
-            'folder': '文件夹',
-          }, (value) => apply(() => _type = value)),
-          _choice(
-            _category ?? 'all',
-            _categories,
-            (value) => apply(() => _category = value == 'all' ? null : value),
-          ),
-          _sizeInput(_size, '最小 MB'),
-          _sizeInput(_maximumSize, '最大 MB'),
-          dateControl(true),
-          dateControl(false),
-          FilterChip(
-            label: const Text('包含子目录'),
-            selected: _recursive,
-            onSelected: (value) => apply(() => _recursive = value),
-          ),
-          FilterChip(
-            label: const Text('区分大小写'),
-            selected: _caseSensitive,
-            onSelected: (value) => apply(() => _caseSensitive = value),
-          ),
-          FilterChip(
-            label: const Text('显示隐藏项'),
-            selected: _showHidden,
-            onSelected: (value) => apply(() => _showHidden = value),
-          ),
-          if (_filterCount > 0)
-            TextButton(onPressed: _resetFilters, child: const Text('重置筛选')),
-        ],
-      ),
-    );
-  }
-
-  Widget _sizeInput(TextEditingController controller, String label) => SizedBox(
-    width: 68,
-    child: TextField(
-      controller: controller,
-      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-      decoration: InputDecoration(
-        hintText: label,
-        hintStyle: TextStyle(color: p.secondary, fontSize: 11),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-      ),
-      style: const TextStyle(fontSize: 12),
-      onChanged: (_) => _scheduleSearch(),
-    ),
-  );
-
-  Widget _table(List<DesktopEntry> chosen, bool canAct) => LayoutBuilder(
-    builder: (context, limits) => _buildTable(
-      chosen,
-      canAct,
-      showPath: limits.maxWidth >= 475,
-      showTime: limits.maxWidth >= 635,
-    ),
-  );
-
-  Widget _buildTable(
-    List<DesktopEntry> chosen,
-    bool canAct, {
-    required bool showPath,
-    required bool showTime,
-  }) {
-    final resultCount = _loading && _results.isEmpty
-        ? '搜索中'
-        : '${countLabel(_total)} 项';
-    return Column(
-      children: [
-        SizedBox(
-          height: 42,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    '搜索结果',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  chosen.isEmpty
-                      ? resultCount
-                      : '已选 ${countLabel(chosen.length)} 项',
-                  style: metricStyle.copyWith(fontSize: 11, color: p.secondary),
-                ),
-                if (!showPath || !showTime) ...[
-                  const SizedBox(width: 5),
-                  PopupMenuButton<String>(
-                    style: _toolButtonStyle,
-                    tooltip: '其他排序列',
-                    icon: const Icon(Icons.sort, size: 16),
-                    onSelected: _sortBy,
-                    itemBuilder: (context) => [
-                      if (!showPath)
-                        CheckedPopupMenuItem(
-                          checked: _sort == 'path',
-                          value: 'path',
-                          child: const Text('按路径排序'),
-                        ),
-                      if (!showTime)
-                        CheckedPopupMenuItem(
-                          checked: _sort == 'time',
-                          value: 'time',
-                          child: const Text('按修改时间排序'),
-                        ),
-                    ],
-                  ),
-                ],
-                if (chosen.isNotEmpty) ...[
-                  const SizedBox(width: 5),
-                  IconButton(
-                    style: _toolButtonStyle,
-                    onPressed: _copyPaths,
-                    tooltip: '复制路径',
-                    icon: const Icon(Icons.content_copy_outlined, size: 15),
-                  ),
-                  IconButton(
-                    style: _toolButtonStyle,
-                    tooltip: '下载到电脑',
-                    onPressed: canAct ? () => _pull(chosen) : null,
-                    icon: const Icon(Icons.download_outlined, size: 17),
-                  ),
-                  IconButton(
-                    style: _toolButtonStyle,
-                    tooltip: '重命名（F2）',
-                    onPressed: canAct ? _rename : null,
-                    icon: const Icon(Icons.drive_file_rename_outline, size: 16),
-                  ),
-                  IconButton(
-                    style: _toolButtonStyle,
-                    tooltip: '删除所选',
-                    onPressed: canAct ? _delete : null,
-                    icon: const Icon(Icons.delete_outline, size: 16),
-                  ),
-                ],
-                IconButton(
-                  style: _toolButtonStyle,
-                  tooltip: '详情窗格',
-                  onPressed: () => _toggleDetails(chosen, canAct),
-                  icon: Icon(
-                    Icons.vertical_split_outlined,
-                    size: 18,
-                    color: _showDetails ? p.teal : p.secondary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        SizedBox(
-          height: 2,
-          child: _loading || _working
-              ? const LinearProgressIndicator(minHeight: 2)
-              : Align(
-                  alignment: Alignment.bottomCenter,
-                  child: Divider(height: 1, thickness: 1, color: p.rule),
-                ),
-        ),
-        _fileColumns([
-          const SizedBox(width: 34),
-          Expanded(flex: 5, child: _sortTitle('名称', 'name')),
-          if (showPath) Expanded(flex: 4, child: _sortTitle('路径', 'path')),
-          if (showTime)
-            SizedBox(
-              width: 122,
-              child: _sortTitle('修改时间', 'time', numeric: true),
-            ),
-          SizedBox(width: 78, child: _sortTitle('大小', 'size', numeric: true)),
-        ], heading: true),
-        Expanded(
-          child: _error != null
-              ? BlankState(
-                  icon: Icons.error_outline,
-                  title: '无法读取结果',
-                  detail: _error,
-                )
-              : _results.isEmpty && !_loading
-              ? const BlankState(
-                  icon: Icons.search_off_outlined,
-                  title: '没有匹配条目',
-                )
-              : Scrollbar(
-                  child: ListView.builder(
-                    controller: _scroll,
-                    itemExtent: _fileRowHeight,
-                    itemCount: _results.length + (_hasMore ? 1 : 0),
-                    itemBuilder: (context, i) {
-                      if (i < _results.length) {
-                        return _fileRow(
-                          _results[i],
-                          i,
-                          showPath: showPath,
-                          showTime: showTime,
-                        );
-                      }
-                      return Center(
-                        child: TextButton(
-                          onPressed: _pageLoading ? null : _loadNext,
-                          child: Text(_pageLoading ? '正在加载更多…' : '加载更多结果'),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _sortTitle(String label, String column, {bool numeric = false}) {
-    final selected = _sort == column;
-    final desc = _descending ?? (column == 'size' || column == 'time');
-    return InkWell(
-      onTap: () => _sortBy(column),
-      child: Padding(
-        padding: EdgeInsetsDirectional.only(
-          start: column == 'path' ? 8 : 0,
-          top: 6,
-          bottom: 6,
-        ),
-        child: Row(
-          mainAxisAlignment: numeric
-              ? MainAxisAlignment.end
-              : MainAxisAlignment.start,
-          children: [
-            if (numeric && selected)
-              Icon(
-                desc ? Icons.arrow_drop_down : Icons.arrow_drop_up,
-                color: p.teal,
-                size: 14,
-              ),
-            Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
-            if (!numeric && selected)
-              Icon(
-                desc ? Icons.arrow_drop_down : Icons.arrow_drop_up,
-                color: p.teal,
-                size: 14,
-              ),
           ],
         ),
       ),
@@ -2097,15 +1568,18 @@ class FileWorkspaceState extends State<FileWorkspace> {
         _note('搜索范围已改变，请重新导出。');
         return;
       }
-      final count = await showCsvExportProgress(
-        context,
-        title: '导出搜索结果',
-        write: (progress, cancelled) => exportSearchCsv(
-          _index,
-          search,
-          destination,
-          onProgress: progress,
-          isCancelled: () => cancelled() || !mounted || widget.source != source,
+      final count = await DesktopActivity.instance.run(
+        () => showCsvExportProgress(
+          context,
+          title: '导出搜索结果',
+          write: (progress, cancelled) => exportSearchCsv(
+            _index,
+            search,
+            destination,
+            onProgress: progress,
+            isCancelled: () =>
+                cancelled() || !mounted || widget.source != source,
+          ),
         ),
       );
       if (count != null) _note('已导出 ${countLabel(count)} 项');
@@ -2116,31 +1590,1199 @@ class FileWorkspaceState extends State<FileWorkspace> {
     }
   }
 
+  /// Docks the details panel when there is room; otherwise shows it as a dialog.
   void _toggleDetails(List<DesktopEntry> chosen, bool canAct) {
     if ((context.size?.width ?? 0) >= _detailsDockWidth) {
       setState(() => _showDetails = !_showDetails);
-    } else {
-      unawaited(
-        showDialog<void>(
-          context: context,
-          builder: (context) => Dialog(
-            child: SizedBox(
-              width: 315,
-              height: 370,
-              child: _inspector(
-                chosen,
-                canAct,
-                docked: false,
-                onClose: () => Navigator.pop(context),
-              ),
+      return;
+    }
+    unawaited(
+      showDialog<void>(
+        context: context,
+        builder: (context) => Dialog(
+          child: SizedBox(
+            width: 320,
+            height: 400,
+            child: _inspector(
+              WorkspaceColors.of(context),
+              chosen,
+              canAct,
+              docked: false,
+              onClose: () => Navigator.pop(context),
             ),
           ),
         ),
-      );
-    }
+      ),
+    );
   }
 
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) return const SizedBox.shrink();
+    final c = WorkspaceColors.of(context);
+    final chosen = _chosen;
+    final canWrite = widget.device != null && !_working;
+    final canAct =
+        canWrite &&
+        chosen.isNotEmpty &&
+        chosen.every((item) => DesktopAdb.canWrite(_index.pathOf(item.id)));
+    final folderPath = _index.pathOf(widget.folder);
+    final canPush =
+        canWrite &&
+        (folderPath == '/storage/emulated/0' ||
+            DesktopAdb.canWrite(folderPath));
+
+    return CallbackShortcuts(
+      bindings: {
+        ...navigationShortcuts(() => this),
+        if (_editingPath)
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            _closePath();
+            _resultsFocus.requestFocus();
+          },
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+          _closePath();
+          _searchFocus.requestFocus();
+        },
+        const SingleActivator(LogicalKeyboardKey.f2): () {
+          if (canAct && !_editingPath) unawaited(_rename());
+        },
+        if (canAct && !_editingPath)
+          const SingleActivator(LogicalKeyboardKey.delete): () {
+            if (_resultsFocus.hasFocus) unawaited(_delete());
+          },
+      },
+      child: Focus(
+        autofocus: true,
+        skipTraversal: true,
+        child: FocusTraversalGroup(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _toolbar(canPush, chosen, canAct),
+              if (_pathError case final error?) _pathErrorLine(c, error),
+              _searchRow(c, chosen),
+              if (_advanced) _filterPanel(c) else const SizedBox(height: 4),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, limits) {
+                    final dock =
+                        _showDetails && limits.maxWidth >= _detailsDockWidth;
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: CallbackShortcuts(
+                            bindings: {
+                              if (_tree != null) ...{
+                                const SingleActivator(
+                                  LogicalKeyboardKey.arrowLeft,
+                                ): _collapseFocused,
+                                const SingleActivator(
+                                  LogicalKeyboardKey.arrowRight,
+                                ): _expandFocused,
+                              },
+                              const SingleActivator(
+                                LogicalKeyboardKey.f10,
+                                shift: true,
+                              ): _showKeyboardResultMenu,
+                              const SingleActivator(
+                                LogicalKeyboardKey.contextMenu,
+                              ): _showKeyboardResultMenu,
+                              const SingleActivator(
+                                LogicalKeyboardKey.enter,
+                                control: true,
+                              ): _openParent,
+                              const SingleActivator(
+                                LogicalKeyboardKey.keyC,
+                                control: true,
+                                shift: true,
+                              ): () {
+                                if (_selected.isNotEmpty) {
+                                  unawaited(_copyPaths());
+                                }
+                              },
+                            },
+                            child: Focus(
+                              focusNode: _resultsFocus,
+                              skipTraversal: true,
+                              child: _table(c, chosen, canAct),
+                            ),
+                          ),
+                        ),
+                        if (dock)
+                          SizedBox(
+                            width: _detailsWidth,
+                            child: _inspector(
+                              c,
+                              chosen,
+                              canAct,
+                              docked: true,
+                              onClose: () =>
+                                  setState(() => _showDetails = false),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Path row: history, shortcuts, breadcrumb and the folder-level actions.
+  Widget _toolbar(bool canPush, List<DesktopEntry> chosen, bool canAct) {
+    final c = WorkspaceColors.of(context);
+    final trail = _trail;
+    final shortcuts = <(int, String)>[
+      (0, '设备根目录'),
+      for (final (path, label) in [
+        ('/storage/emulated/0', '内部存储'),
+        ('/storage/emulated/0/Download', '下载'),
+        ('/storage/emulated/0/DCIM', '相机'),
+        ('/storage/emulated/0/Documents', '文档'),
+      ])
+        if (_index.idOfPath(path) case final found?) (found, label),
+    ];
+    final current = _index.pathOf(widget.folder);
+    final pinned = _pinnedPaths.contains(current);
+    return SizedBox(
+      height: 44,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: LayoutBuilder(
+          builder: (context, limits) {
+            // Below these widths the path needs the row more than the actions do.
+            final iconExport = limits.maxWidth < 600;
+            final tight = limits.maxWidth < 440;
+            return Row(
+              children: [
+                VfIconButton(
+                  icon: Icons.arrow_back_rounded,
+                  tooltip: '后退（Alt+←）',
+                  onPressed: _history.adjacent(-1, _directoryId) == null
+                      ? null
+                      : () => _moveInHistory(-1),
+                ),
+                VfIconButton(
+                  icon: Icons.arrow_forward_rounded,
+                  tooltip: '前进（Alt+→）',
+                  onPressed: _history.adjacent(1, _directoryId) == null
+                      ? null
+                      : () => _moveInHistory(1),
+                ),
+                VfIconButton(
+                  icon: Icons.arrow_upward_rounded,
+                  tooltip: '上级目录（Alt+↑）',
+                  onPressed: trail.length < 2 ? null : _goUp,
+                ),
+                VfMenuButton(
+                  tooltip: '跳转常用位置',
+                  icon: Icons.folder_outlined,
+                  menuChildren: [
+                    for (final (index, (id, label)) in shortcuts.indexed)
+                      VfMenuItem<int>(
+                        autofocus: index == 0,
+                        label: label,
+                        onPressed: () => widget.onFolderChanged(id),
+                      ),
+                  ],
+                ),
+                const SizedBox(width: 2),
+                Expanded(
+                  child: _editingPath
+                      ? SizedBox(
+                          height: 30,
+                          child: TextField(
+                            key: const ValueKey('desktop-path-editor'),
+                            controller: _path,
+                            focusNode: _pathFocus,
+                            textInputAction: TextInputAction.go,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            style: VfText.body(c.ink),
+                            decoration: InputDecoration(
+                              hintText: 'Android 绝对路径',
+                              suffixIcon: VfIconButton(
+                                icon: Icons.arrow_forward_rounded,
+                                iconSize: 14,
+                                tooltip: '转到路径（Enter）',
+                                onPressed: () => _jumpToPath(_path.text),
+                              ),
+                              suffixIconConstraints: const BoxConstraints(
+                                minWidth: 30,
+                                maxHeight: 30,
+                              ),
+                            ),
+                            onChanged: (_) {
+                              if (_pathError != null) {
+                                setState(() => _pathError = null);
+                              }
+                            },
+                            onSubmitted: _jumpToPath,
+                          ),
+                        )
+                      : Row(
+                          children: [
+                            Expanded(
+                              child: BreadcrumbStrip(
+                                child: Row(
+                                  children: [
+                                    for (final id in trail) ...[
+                                      if (id != 0)
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 2,
+                                          ),
+                                          child: Icon(
+                                            Icons.chevron_right_rounded,
+                                            size: 14,
+                                            color: c.tertiary,
+                                          ),
+                                        ),
+                                      _crumb(
+                                        id == 0
+                                            ? '设备'
+                                            : _index.entries[id]!.name,
+                                        current: id == widget.folder,
+                                        onPressed: id == widget.folder
+                                            ? _editPath
+                                            : () => widget.onFolderChanged(id),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                            VfIconButton(
+                              icon: Icons.edit_outlined,
+                              iconSize: 14,
+                              tooltip: '编辑路径（Ctrl+L）',
+                              onPressed: _editPath,
+                            ),
+                          ],
+                        ),
+                ),
+                const SizedBox(width: 4),
+                if (!tight) ...[
+                  VfMenuButton(
+                    key: const ValueKey('pin-menu'),
+                    tooltip: '固定目录',
+                    icon: Icons.push_pin_outlined,
+                    active: pinned,
+                    enabled: !_pinWritePending,
+                    menuChildren: _pinnedMenuItems(),
+                  ),
+                  VfIconButton(
+                    icon: Icons.grid_view_outlined,
+                    tooltip: '分析当前目录空间',
+                    onPressed: () => widget.onSpace(widget.folder),
+                  ),
+                  VfIconButton(
+                    icon: Icons.file_upload_outlined,
+                    tooltip: '上传文件到当前目录',
+                    onPressed: canPush ? _push : null,
+                  ),
+                ],
+                VfIconButton(
+                  icon: Icons.vertical_split_outlined,
+                  tooltip: '详情窗格',
+                  active: _showDetails,
+                  onPressed: () => _toggleDetails(chosen, canAct),
+                ),
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: '导出结果为 CSV',
+                  child: iconExport
+                      ? VfIconButton(
+                          icon: Icons.download_outlined,
+                          tooltip: '导出 CSV',
+                          onPressed: _canExport ? _exportResults : null,
+                        )
+                      : TextButton.icon(
+                          onPressed: _canExport ? _exportResults : null,
+                          icon: const Icon(Icons.download_outlined, size: 15),
+                          label: const Text('导出 CSV'),
+                        ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _crumb(
+    String label, {
+    required bool current,
+    required VoidCallback onPressed,
+  }) {
+    final c = WorkspaceColors.of(context);
+    return TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 26),
+        padding: const EdgeInsets.symmetric(horizontal: 5),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        foregroundColor: current ? c.ink : c.secondary,
+        overlayColor: c.selection,
+        textStyle: VfText.body(current ? c.ink : c.secondary).copyWith(
+          fontWeight: current ? FontWeight.w500 : FontWeight.w400,
+          fontVariations: [FontVariation.weight(current ? 500 : 400)],
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 220),
+        child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ),
+    );
+  }
+
+  Widget _pathErrorLine(WorkspaceColors c, String error) => SizedBox(
+    key: const ValueKey('path-error'),
+    height: 24,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            error,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: VfText.caption(c.danger),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  /// Query field plus the result count, filter toggle, syntax help and bookmarks.
+  Widget _searchRow(WorkspaceColors c, List<DesktopEntry> chosen) {
+    final count = _loading && _results.isEmpty
+        ? '搜索中…'
+        : chosen.isEmpty
+        ? '${countLabel(_total)} 项'
+        : '已选 ${countLabel(chosen.length)} / ${countLabel(_total)} 项';
+    final filters = _filterCount;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 8, 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: VfSearchField(
+              key: const ValueKey('file-search'),
+              controller: _query,
+              focusNode: _searchFocus,
+              hintText: _global ? '搜索整个索引的名称或路径…' : '搜索名称或路径…',
+              prefix: Icon(Icons.search_rounded, size: 16, color: c.tertiary),
+              trailing: ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _query,
+                builder: (context, value, _) => value.text.isNotEmpty
+                    ? VfIconButton(
+                        icon: Icons.close,
+                        size: 24,
+                        iconSize: 14,
+                        tooltip: '清空搜索',
+                        onPressed: () {
+                          _query.clear();
+                          _searchFocus.requestFocus();
+                          unawaited(_search(clear: true));
+                        },
+                      )
+                    : const Padding(
+                        padding: EdgeInsets.only(right: 8),
+                        child: VfKbd('Ctrl F'),
+                      ),
+              ),
+              onChanged: (_) => _scheduleSearch(),
+              onSubmitted: (_) => unawaited(_search(clear: true)),
+            ),
+          ),
+          const SizedBox(width: 10),
+          VfCount(count),
+          const SizedBox(width: 6),
+          VfQuietButton(
+            open: _advanced,
+            tooltip: '高级搜索筛选',
+            onPressed: () => setState(() => _advanced = !_advanced),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.tune_rounded, size: 15),
+                const SizedBox(width: 6),
+                const Text('筛选'),
+                if (filters > 0) ...[
+                  const SizedBox(width: 6),
+                  _filterBadge(c, filters),
+                ],
+              ],
+            ),
+          ),
+          VfIconButton(
+            icon: Icons.help_outline_rounded,
+            tooltip: '搜索语法',
+            onPressed: _searchHelp,
+          ),
+          VfMenuButton(
+            tooltip: '搜索收藏',
+            icon: Icons.bookmark_border_rounded,
+            menuChildren: [
+              VfMenuItem<int>(
+                autofocus: true,
+                label: '收藏当前搜索',
+                onPressed: () => unawaited(_saveBookmark()),
+              ),
+              if (_bookmarks.isNotEmpty)
+                VfMenuItem<int>(
+                  label: '管理收藏',
+                  onPressed: () => unawaited(_manageBookmarks()),
+                ),
+              if (_bookmarks.isNotEmpty) const VfMenuDivider(),
+              for (var i = 0; i < _bookmarks.length; i++)
+                VfMenuItem<int>(
+                  label: _bookmarks[i].name,
+                  onPressed: () => _useBookmark(_bookmarks[i]),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _filterBadge(WorkspaceColors c, int count) => Container(
+    width: 16,
+    height: 16,
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: c.interactive,
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Text(
+      '$count',
+      style: VfText.micro(c.onInteractive).copyWith(
+        fontSize: 10,
+        height: 1,
+        fontVariations: const [FontVariation.weight(600)],
+      ),
+    ),
+  );
+
+  Widget _filterPanel(WorkspaceColors c) {
+    void apply(VoidCallback change) {
+      setState(change);
+      unawaited(_search(clear: true));
+    }
+
+    Widget dateControl(bool start) {
+      final date = _dateLabel(
+        start ? _fromMs : _beforeMs,
+        inclusiveEnd: !start,
+      );
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          VfQuietButton(
+            onPressed: () => _chooseDate(start),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.calendar_today_outlined,
+                  size: 14,
+                  color: c.tertiary,
+                ),
+                const SizedBox(width: 6),
+                Text(date ?? (start ? '开始日期' : '结束日期')),
+              ],
+            ),
+          ),
+          if (date != null)
+            VfIconButton(
+              icon: Icons.close,
+              size: 22,
+              iconSize: 13,
+              tooltip: start ? '清除开始日期' : '清除结束日期',
+              onPressed: () => apply(() {
+                if (start) {
+                  _fromMs = null;
+                } else {
+                  _beforeMs = null;
+                }
+              }),
+            ),
+        ],
+      );
+    }
+
+    return Container(
+      key: const ValueKey('filter-panel'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: c.stripe,
+        border: Border(bottom: BorderSide(color: c.line)),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          VfSelect<String>(
+            value: _global ? 'all' : 'current',
+            prefix: '范围：',
+            options: const {'current': '当前目录', 'all': '整个索引'},
+            onChanged: (value) => apply(() => _global = value == 'all'),
+          ),
+          VfSelect<String>(
+            value: _target,
+            options: const {'name': '按名称匹配', 'path': '按路径匹配'},
+            onChanged: (value) => apply(() => _target = value),
+          ),
+          VfSelect<String>(
+            value: _type,
+            prefix: '类型：',
+            options: const {'all': '所有条目', 'file': '文件', 'folder': '文件夹'},
+            onChanged: (value) => apply(() => _type = value),
+          ),
+          VfSelect<String>(
+            value: _category ?? 'all',
+            prefix: '类别：',
+            options: _categories,
+            onChanged: (value) =>
+                apply(() => _category = value == 'all' ? null : value),
+          ),
+          _sizeInput(_size, '最小 MB'),
+          _sizeInput(_maximumSize, '最大 MB'),
+          dateControl(true),
+          dateControl(false),
+          VfChipToggle(
+            label: '包含子目录',
+            selected: _recursive,
+            onChanged: (value) => apply(() => _recursive = value),
+          ),
+          VfChipToggle(
+            label: '区分大小写',
+            selected: _caseSensitive,
+            onChanged: (value) => apply(() => _caseSensitive = value),
+          ),
+          VfChipToggle(
+            label: '显示隐藏项',
+            selected: _showHidden,
+            onChanged: (value) => apply(() => _showHidden = value),
+          ),
+          if (_filterCount > 0)
+            TextButton(onPressed: _resetFilters, child: const Text('重置筛选')),
+        ],
+      ),
+    );
+  }
+
+  Widget _sizeInput(TextEditingController controller, String label) => SizedBox(
+    width: 92,
+    height: 28,
+    child: TextField(
+      controller: controller,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      style: VfText.body(p.ink),
+      decoration: InputDecoration(
+        hintText: label,
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      ),
+      onChanged: (_) => _scheduleSearch(),
+    ),
+  );
+
+  /// Column header row with the select-all box and sortable titles.
+  Widget _table(WorkspaceColors c, List<DesktopEntry> chosen, bool canAct) {
+    return LayoutBuilder(
+      builder: (context, limits) {
+        final showPath = _filtering && limits.maxWidth >= 640;
+        // The share track only means something for rows of the folder tree.
+        final showShare = _tree != null && limits.maxWidth >= 640;
+        final showTime = limits.maxWidth >= 420;
+        // Sorting by path only means something for search hits.
+        final otherColumns = !showTime || (!showPath && _tree == null);
+        final allChecked =
+            _results.isNotEmpty &&
+            _results.every((row) => _selected.contains(row.id));
+        return Stack(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  height: 32,
+                  decoration: BoxDecoration(
+                    color: c.stripe,
+                    border: Border(
+                      top: BorderSide(color: c.line),
+                      bottom: BorderSide(color: c.line),
+                    ),
+                  ),
+                  // Line the last title up with the values below it unless the
+                  // "other columns" button needs the room.
+                  padding: EdgeInsetsDirectional.only(
+                    end: otherColumns ? 4 : 14,
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 36,
+                        child: Center(
+                          child: _results.isEmpty
+                              ? null
+                              : VfCheckbox(
+                                  value: allChecked,
+                                  semanticLabel: '全选',
+                                  onChanged: (_) => _toggleAll(),
+                                ),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 3,
+                        child: Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 12),
+                          child: _sortTitle('名称', 'name'),
+                        ),
+                      ),
+                      if (showPath)
+                        Expanded(
+                          flex: 4,
+                          child: Padding(
+                            padding: const EdgeInsetsDirectional.only(start: 8),
+                            child: _sortTitle('路径', 'path'),
+                          ),
+                        ),
+                      if (showShare)
+                        SizedBox(width: _shareWidth, child: _headerLabel('占比')),
+                      if (showTime)
+                        SizedBox(
+                          width: _timeWidth,
+                          child: _sortTitle('修改时间', 'time', numeric: true),
+                        ),
+                      SizedBox(
+                        width: _sizeWidth,
+                        child: _sortTitle('大小', 'size', numeric: true),
+                      ),
+                      // Sorting by path only means something for search hits.
+                      if (otherColumns)
+                        VfMenuButton(
+                          tooltip: '其他排序列',
+                          icon: Icons.sort_rounded,
+                          menuChildren: [
+                            if (!showPath && _tree == null)
+                              VfMenuItem<String>(
+                                autofocus: true,
+                                label: '按路径排序',
+                                selected: _sort == 'path',
+                                onPressed: () => _sortBy('path'),
+                              ),
+                            if (!showTime)
+                              VfMenuItem<String>(
+                                autofocus: showPath || _tree != null,
+                                label: '按修改时间排序',
+                                selected: _sort == 'time',
+                                onPressed: () => _sortBy('time'),
+                              ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  height: 2,
+                  child: _loading || _working
+                      ? const LinearProgressIndicator(minHeight: 2)
+                      : ColoredBox(color: c.line),
+                ),
+                Expanded(
+                  child: _error != null
+                      ? BlankState(
+                          compact: true,
+                          icon: Icons.error_outline_rounded,
+                          title: '无法读取结果',
+                          detail: _error,
+                        )
+                      : _results.isEmpty && !_loading
+                      ? (_tree != null
+                            ? const BlankState(
+                                compact: true,
+                                icon: Icons.folder_open_rounded,
+                                title: '此目录为空',
+                                detail: '没有可显示的条目。',
+                              )
+                            : const BlankState(
+                                compact: true,
+                                icon: Icons.search_off_rounded,
+                                title: '没有匹配条目',
+                                detail: '试试更短的关键词，或放宽筛选条件。',
+                              ))
+                      : Scrollbar(
+                          child: ListView.builder(
+                            controller: _scroll,
+                            itemExtent: _rowHeight,
+                            itemCount: _results.length + (_hasMore ? 1 : 0),
+                            itemBuilder: (context, i) {
+                              if (i < _results.length) {
+                                return _fileRow(
+                                  _results[i],
+                                  i,
+                                  showPath: showPath,
+                                  showShare: showShare,
+                                  showTime: showTime,
+                                  tree: _tree?[i],
+                                );
+                              }
+                              return Center(
+                                child: TextButton(
+                                  onPressed: _pageLoading ? null : _loadNext,
+                                  child: Text(
+                                    _pageLoading ? '正在加载更多…' : '加载更多结果',
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                ),
+              ],
+            ),
+            if (chosen.isNotEmpty)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 16,
+                child: Center(child: _selectionBar(c, chosen, canAct)),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Floating actions for the current selection, so the table header stays clean.
+  Widget _selectionBar(
+    WorkspaceColors c,
+    List<DesktopEntry> chosen,
+    bool canAct,
+  ) {
+    return Material(
+      color: c.raised,
+      elevation: 8,
+      shadowColor: c.isDark
+          ? Colors.black.withValues(alpha: 0.56)
+          : const Color(0x26000000),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(8),
+        side: BorderSide(color: c.line),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '已选 ${countLabel(chosen.length)} 项',
+              style: VfText.bodyMedium(c.ink),
+            ),
+            const SizedBox(width: 10),
+            VfQuietButton(
+              onPressed: _copyPaths,
+              child: const _BarLabel(Icons.content_copy_outlined, '复制路径'),
+            ),
+            VfQuietButton(
+              onPressed: canAct ? () => _pull(chosen) : null,
+              tooltip: canAct ? null : '所选条目需位于手机共享存储内',
+              child: const _BarLabel(Icons.download_outlined, '下载到电脑'),
+            ),
+            VfQuietButton(
+              onPressed: canAct ? _rename : null,
+              tooltip: '重命名（F2）',
+              child: const _BarLabel(
+                Icons.drive_file_rename_outline_rounded,
+                '重命名',
+              ),
+            ),
+            VfQuietButton(
+              onPressed: canAct ? _delete : null,
+              danger: true,
+              tooltip: '删除所选',
+              child: const _BarLabel(Icons.delete_outline_rounded, '删除'),
+            ),
+            VfIconButton(
+              icon: Icons.close,
+              size: 24,
+              iconSize: 14,
+              tooltip: '取消选择',
+              onPressed: () => setState(() {
+                _selected.clear();
+                _lastPicked = null;
+              }),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sortTitle(String label, String column, {bool numeric = false}) {
+    final c = WorkspaceColors.of(context);
+    final selected = _viewSort == column;
+    final desc = _descending ?? (column == 'size' || column == 'time');
+    return InkWell(
+      onTap: () => _sortBy(column),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 7),
+        child: Row(
+          mainAxisAlignment: numeric
+              ? MainAxisAlignment.end
+              : MainAxisAlignment.start,
+          children: [
+            if (numeric && selected) _sortArrow(c, desc),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: VfText.label(selected ? c.ink : c.secondary),
+              ),
+            ),
+            if (!numeric && selected) ...[
+              const SizedBox(width: 2),
+              _sortArrow(c, desc),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sortArrow(WorkspaceColors c, bool desc) => Icon(
+    desc ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
+    size: 11,
+    color: c.ink,
+  );
+
+  void _toggleAll() {
+    setState(() {
+      if (_results.isNotEmpty && _selected.length >= _results.length) {
+        _selected.clear();
+        _lastPicked = null;
+      } else {
+        _selected
+          ..clear()
+          ..addAll(_results.map((row) => row.id));
+        _lastPicked = _results.lastOrNull?.id;
+      }
+    });
+  }
+
+  /// Parent directory shown next to a search hit, relative to the search root
+  /// so the informative end of the path survives truncation.
+  String _parentLabel(DesktopEntry entry) {
+    final parent = _index.pathOf(entry.parentId);
+    final root = _global ? '/' : _index.pathOf(widget.folder);
+    if (parent == root) return '/';
+    if (root != '/' && parent.startsWith('$root/')) {
+      return parent.substring(root.length);
+    }
+    return parent;
+  }
+
+  Widget _fileRow(
+    DesktopEntry entry,
+    int i, {
+    required bool showPath,
+    required bool showShare,
+    required bool showTime,
+    _TreeRow? tree,
+  }) {
+    final c = WorkspaceColors.of(context);
+    final path = _index.pathOf(entry.id);
+    final checked = _selected.contains(entry.id);
+    void open() {
+      if (entry.isDirectory) {
+        _browseFolder(entry.id);
+      } else if (widget.device != null && DesktopAdb.canWrite(path)) {
+        unawaited(_pull([entry]));
+      }
+    }
+
+    return _RowFocus(
+      key: ValueKey(entry.id),
+      builder: (context, node) => Material(
+        color: checked ? c.selection : Colors.transparent,
+        child: InkWell(
+          focusNode: node,
+          onTap: () => _clickRow(entry, i, open, node),
+          onFocusChange: (focused) {
+            if (focused) _focusedResult = entry.id;
+            if (!focused && _focusedResult == entry.id) _focusedResult = null;
+          },
+          onSecondaryTapUp: (details) => unawaited(
+            _showResultMenu(clicked: entry, position: details.globalPosition),
+          ),
+          focusColor: c.selectionStrong,
+          hoverColor: checked ? c.selectionStrong : c.hover,
+          child: Stack(
+            children: [
+              Container(
+                height: _rowHeight,
+                padding: const EdgeInsetsDirectional.only(end: 14),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.line)),
+                ),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 36,
+                      child: Center(
+                        child: VfCheckbox(
+                          value: checked,
+                          semanticLabel: '选择 ${entry.name}',
+                          onChanged: (_) => _toggle(entry),
+                        ),
+                      ),
+                    ),
+                    if (tree != null) ...[
+                      SizedBox(width: tree.depth * 14.0),
+                      SizedBox(
+                        width: 20,
+                        child: tree.expandable
+                            ? _expander(entry, tree.expanded)
+                            : null,
+                      ),
+                    ],
+                    Icon(
+                      entry.isDirectory
+                          ? Icons.folder_rounded
+                          : _fileGlyph(entry.name),
+                      size: 16,
+                      color: entry.isDirectory ? c.folder : c.tertiary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 3,
+                      child: Tooltip(
+                        message: entry.name,
+                        waitDuration: const Duration(milliseconds: 900),
+                        child: Text(
+                          entry.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: entry.isDirectory
+                              ? VfText.bodyMedium(c.ink)
+                              : VfText.body(c.ink),
+                        ),
+                      ),
+                    ),
+                    if (showPath)
+                      Expanded(
+                        flex: 4,
+                        child: Padding(
+                          padding: const EdgeInsetsDirectional.only(start: 8),
+                          child: Tooltip(
+                            message: path,
+                            waitDuration: const Duration(milliseconds: 900),
+                            child: Text(
+                              _parentLabel(entry),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: VfText.caption(c.secondary),
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (showShare)
+                      SizedBox(
+                        width: _shareWidth,
+                        child: _shareBar(tree!.share),
+                      ),
+                    if (showTime)
+                      SizedBox(
+                        width: _timeWidth,
+                        child: Text(
+                          entry.mtimeMs <= 0
+                              ? '—'
+                              : timeLabel(
+                                  DateTime.fromMillisecondsSinceEpoch(
+                                    entry.mtimeMs,
+                                  ),
+                                ),
+                          textAlign: TextAlign.right,
+                          style: VfText.caption(c.secondary),
+                        ),
+                      ),
+                    _sizeCell(entry, tree),
+                  ],
+                ),
+              ),
+              if (checked)
+                PositionedDirectional(
+                  start: 0,
+                  top: 0,
+                  bottom: 1,
+                  width: 2,
+                  child: IgnorePointer(child: ColoredBox(color: c.interactive)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Chevron in front of a folder with children; its taps never select the row.
+  Widget _expander(DesktopEntry entry, bool expanded) {
+    final c = WorkspaceColors.of(context);
+    return Tooltip(
+      message: expanded ? '折叠（←）' : '展开（→）',
+      waitDuration: const Duration(milliseconds: 600),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _toggleExpanded(entry, expand: !expanded),
+          child: Center(
+            child: Icon(
+              expanded
+                  ? Icons.keyboard_arrow_down_rounded
+                  : Icons.keyboard_arrow_right_rounded,
+              size: 16,
+              color: c.secondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Right-aligned size. In the tree a folder shows its recursive total.
+  Widget _sizeCell(DesktopEntry entry, _TreeRow? tree) {
+    final c = WorkspaceColors.of(context);
+    final total = entry.isDirectory ? tree?.total : null;
+    return SizedBox(
+      width: _sizeWidth,
+      child: Text(
+        entry.isDirectory
+            ? (total == null ? '—' : bytesLabel(total))
+            : bytesLabel(entry.size),
+        textAlign: TextAlign.right,
+        style: VfText.caption(
+          entry.isDirectory && total == null ? c.tertiary : c.ink,
+        ),
+      ),
+    );
+  }
+
+  /// Share of the parent's size as a short track. A bar stays readable where
+  /// a percentage would round to "0.0%" for most rows.
+  Widget _shareBar(double share) {
+    final c = WorkspaceColors.of(context);
+    return Tooltip(
+      message: '占父目录 ${(share * 100).toStringAsFixed(1)}%',
+      waitDuration: const Duration(milliseconds: 700),
+      child: Center(
+        child: SizedBox(
+          width: 44,
+          height: 4,
+          child: Stack(
+            children: [
+              // A box without a child takes the smallest allowed size, which
+              // in a Stack is zero, so both parts fill explicitly.
+              SizedBox.expand(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: c.line,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              if (share > 0)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: FractionallySizedBox(
+                    widthFactor: share.clamp(0.07, 1.0),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: c.isDark
+                            ? c.secondary
+                            : c.ink.withValues(alpha: 0.34),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Column title that cannot be sorted, centered over its column.
+  Widget _headerLabel(String label) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 7),
+    child: Center(
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: VfText.label(p.secondary),
+      ),
+    ),
+  );
+
+  /// Neutral glyph chosen by extension; folders never use it.
+  static IconData _fileGlyph(String name) {
+    final extension = name.contains('.')
+        ? name.split('.').last.toLowerCase()
+        : '';
+    return switch (extension) {
+      'jpg' ||
+      'jpeg' ||
+      'png' ||
+      'gif' ||
+      'webp' ||
+      'heic' ||
+      'bmp' ||
+      'svg' => Icons.image_outlined,
+      'mp4' ||
+      'mkv' ||
+      'mov' ||
+      'avi' ||
+      'webm' ||
+      '3gp' => Icons.videocam_outlined,
+      'mp3' ||
+      'flac' ||
+      'aac' ||
+      'wav' ||
+      'm4a' ||
+      'ogg' => Icons.audiotrack_outlined,
+      'zip' || 'rar' || '7z' || 'tar' || 'gz' => Icons.folder_zip_outlined,
+      'apk' => Icons.android_outlined,
+      'pdf' => Icons.picture_as_pdf_outlined,
+      'doc' || 'docx' || 'txt' || 'md' || 'rtf' => Icons.description_outlined,
+      'xls' || 'xlsx' || 'csv' => Icons.table_view_outlined,
+      'ppt' || 'pptx' => Icons.slideshow_outlined,
+      _ => Icons.insert_drive_file_outlined,
+    };
+  }
+
+  /// Side panel for the selection, or for the open folder when nothing is selected.
   Widget _inspector(
+    WorkspaceColors c,
     List<DesktopEntry> items,
     bool canAct, {
     required bool docked,
@@ -2160,103 +2802,91 @@ class FileWorkspaceState extends State<FileWorkspace> {
         : item.isDirectory
         ? '文件夹'
         : '文件';
-    final icon = item == null || item.isDirectory
-        ? Icons.folder_outlined
-        : Icons.description_outlined;
     return Container(
-      decoration: docked
-          ? BoxDecoration(
-              color: p.raised,
-              border: Border(left: BorderSide(color: p.line)),
-            )
-          : null,
+      decoration: BoxDecoration(
+        border: Border(left: BorderSide(color: c.line)),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            height: 42,
+            height: 44,
             child: Padding(
-              padding: const EdgeInsetsDirectional.only(start: 12, end: 9),
+              padding: const EdgeInsetsDirectional.only(start: 14, end: 8),
               child: Row(
                 children: [
-                  const Expanded(
-                    child: Text(
-                      '文件详情',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                  Expanded(
+                    child: Text('文件详情', style: VfText.bodyStrong(c.ink)),
                   ),
-                  IconButton(
-                    style: _toolButtonStyle,
+                  VfIconButton(
+                    icon: Icons.close,
+                    iconSize: 15,
                     tooltip: '关闭详情',
                     onPressed: onClose,
-                    icon: const Icon(Icons.close, size: 16),
                   ),
                 ],
               ),
             ),
           ),
-          Divider(height: 1, thickness: 1, color: p.rule),
+          Divider(height: 1, thickness: 1, color: c.line),
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(13, 15, 13, 14),
+              padding: const EdgeInsets.fromLTRB(14, 16, 14, 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: p.surface,
-                        border: Border.all(color: p.line),
-                        borderRadius: BorderRadius.circular(7),
-                      ),
-                      padding: const EdgeInsets.all(8),
-                      child: Icon(icon, size: 20, color: p.teal),
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: c.stripe,
+                      border: Border.all(color: c.line),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(
+                      item == null || item.isDirectory
+                          ? Icons.folder_rounded
+                          : _fileGlyph(item.name),
+                      size: 22,
+                      color: item == null || item.isDirectory
+                          ? c.folder
+                          : c.secondary,
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 12),
                   Text(
                     title,
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: p.ink,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 14,
-                    ),
+                    style: VfText.title(c.ink),
                   ),
-                  Text(
-                    kind,
-                    style: TextStyle(color: p.secondary, fontSize: 11),
-                  ),
-                  const SizedBox(height: 13),
+                  const SizedBox(height: 2),
+                  Text(kind, style: VfText.caption(c.tertiary)),
+                  const SizedBox(height: 16),
                   if (item != null && !item.isDirectory)
-                    _property('大小', bytesLabel(item.size)),
+                    VfProperty('大小', bytesLabel(item.size)),
                   if (item != null && item.mtimeMs > 0)
-                    _property(
+                    VfProperty(
                       '修改时间',
                       timeLabel(
                         DateTime.fromMillisecondsSinceEpoch(item.mtimeMs),
                       ),
                     ),
                   if (items.length <= 1)
-                    _property('完整路径', path, selectable: true),
+                    VfProperty('完整路径', path, selectable: true),
                   if (items.isNotEmpty) ...[
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 8),
                     OutlinedButton.icon(
                       onPressed: _copyPaths,
-                      icon: const Icon(Icons.content_copy, size: 14),
+                      icon: const Icon(Icons.content_copy_outlined, size: 15),
                       label: const Text('复制路径'),
                     ),
                   ],
                   if (canAct) ...[
-                    const SizedBox(height: 5),
-                    FilledButton.tonalIcon(
+                    const SizedBox(height: 6),
+                    FilledButton.icon(
                       onPressed: () => _pull(items),
-                      icon: const Icon(Icons.download_outlined, size: 17),
+                      icon: const Icon(Icons.download_outlined, size: 16),
                       label: const Text('下载到电脑'),
                     ),
                   ],
@@ -2268,205 +2898,42 @@ class FileWorkspaceState extends State<FileWorkspace> {
       ),
     );
   }
+}
 
-  Widget _property(String key, String value, {bool selectable = false}) =>
-      Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(key, style: TextStyle(color: p.secondary, fontSize: 11)),
-            if (selectable)
-              SelectableText(
-                value,
-                maxLines: 4,
-                style: TextStyle(color: p.ink, fontSize: 11),
-              )
-            else
-              Text(
-                value,
-                style: metricStyle.copyWith(color: p.ink, fontSize: 12),
-              ),
-          ],
-        ),
-      );
+/// Icon and label of an action in the selection bar.
+class _BarLabel extends StatelessWidget {
+  const _BarLabel(this.icon, this.label);
 
-  Widget _choice(
-    String current,
-    Map<String, String> choices,
-    ValueChanged<String> changed,
-  ) {
-    return MenuAnchor(
-      builder: (context, controller, child) => OutlinedButton.icon(
-        onPressed: () {
-          if (controller.isOpen) {
-            controller.close();
-          } else {
-            controller.open();
-          }
-        },
-        icon: const Icon(Icons.arrow_drop_down, size: 18),
-        iconAlignment: IconAlignment.end,
-        style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-        ),
-        label: Text(choices[current] ?? choices.values.first),
-      ),
-      menuChildren: [
-        for (final item in choices.entries)
-          MenuItemButton(
-            leadingIcon: item.key == current
-                ? const Icon(Icons.check, size: 18)
-                : const SizedBox(width: 18),
-            onPressed: () => changed(item.key),
-            child: Text(item.value),
-          ),
-      ],
-    );
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [Icon(icon, size: 15), const SizedBox(width: 6), Text(label)],
+  );
+}
+
+/// Owns the focus node of one table row, so that a click can focus that row
+/// and the arrow keys continue from it. The node dies with the row.
+class _RowFocus extends StatefulWidget {
+  const _RowFocus({super.key, required this.builder});
+
+  final Widget Function(BuildContext context, FocusNode node) builder;
+
+  @override
+  State<_RowFocus> createState() => _RowFocusState();
+}
+
+class _RowFocusState extends State<_RowFocus> {
+  late final _node = FocusNode();
+
+  @override
+  void dispose() {
+    _node.dispose();
+    super.dispose();
   }
 
-  Widget _fileColumns(List<Widget> children, {bool heading = false}) {
-    return Container(
-      height: heading ? 32 : _fileRowHeight,
-      decoration: BoxDecoration(
-        color: heading ? p.raised : null,
-        border: Border(bottom: BorderSide(color: heading ? p.line : p.rule)),
-      ),
-      padding: const EdgeInsetsDirectional.only(end: 13),
-      child: DefaultTextStyle(
-        style: Theme.of(context).textTheme.bodySmall!.copyWith(
-          color: heading ? p.secondary : p.ink,
-          fontSize: heading ? 11 : 12,
-          fontWeight: heading ? FontWeight.w500 : FontWeight.w400,
-        ),
-        child: Row(children: children),
-      ),
-    );
-  }
-
-  Widget _fileRow(
-    DesktopEntry entry,
-    int i, {
-    required bool showPath,
-    required bool showTime,
-  }) {
-    final path = _index.pathOf(entry.id);
-    final checked = _selected.contains(entry.id);
-    void open() {
-      if (entry.isDirectory) {
-        _browseFolder(entry.id);
-      } else if (widget.device != null && DesktopAdb.canWrite(path)) {
-        unawaited(_pull([entry]));
-      }
-    }
-
-    return Material(
-      key: ValueKey(entry.id),
-      color: checked ? p.selection : p.surface,
-      child: InkWell(
-        onTap: () {
-          if (!_resultsFocus.hasFocus) _resultsFocus.requestFocus();
-          _pick(entry, i);
-        },
-        onDoubleTap: open,
-        onFocusChange: (focused) {
-          if (focused) _focusedResult = entry.id;
-          if (!focused && _focusedResult == entry.id) _focusedResult = null;
-        },
-        onSecondaryTapUp: (details) => unawaited(
-          _showResultMenu(clicked: entry, position: details.globalPosition),
-        ),
-        focusColor: p.teal.withValues(alpha: .17),
-        hoverColor: checked ? p.teal.withValues(alpha: .08) : p.hover,
-        child: Stack(
-          children: [
-            _fileColumns([
-              SizedBox(
-                width: 34,
-                child: Checkbox(
-                  value: checked,
-                  semanticLabel: '选择 ${entry.name}',
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  onChanged: (_) => _toggle(entry),
-                ),
-              ),
-              Expanded(
-                flex: 5,
-                child: Row(
-                  children: [
-                    Icon(
-                      entry.isDirectory
-                          ? Icons.folder_outlined
-                          : Icons.description_outlined,
-                      size: 16,
-                      color: checked || entry.isDirectory
-                          ? p.teal
-                          : p.secondary,
-                    ),
-                    SizedBox(width: 6),
-                    Expanded(
-                      child: Tooltip(
-                        message: entry.name,
-                        child: Text(
-                          entry.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (showPath)
-                Expanded(
-                  flex: 4,
-                  child: Tooltip(
-                    message: path,
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 8),
-                      child: Text(
-                        path,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: p.secondary),
-                      ),
-                    ),
-                  ),
-                ),
-              if (showTime)
-                SizedBox(
-                  width: 122,
-                  child: Text(
-                    entry.mtimeMs <= 0
-                        ? '—'
-                        : timeLabel(
-                            DateTime.fromMillisecondsSinceEpoch(entry.mtimeMs),
-                          ),
-                    textAlign: TextAlign.right,
-                    style: metricStyle.copyWith(color: p.secondary),
-                  ),
-                ),
-              SizedBox(
-                width: 78,
-                child: Text(
-                  entry.isDirectory ? '—' : bytesLabel(entry.size),
-                  textAlign: TextAlign.right,
-                  style: metricStyle,
-                ),
-              ),
-            ]),
-            if (checked)
-              PositionedDirectional(
-                start: 0,
-                top: 0,
-                bottom: 1,
-                width: 2,
-                child: IgnorePointer(child: ColoredBox(color: p.teal)),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _node);
 }

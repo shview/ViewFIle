@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'design.dart';
+import 'kit.dart';
+
 class QuickAction {
   const QuickAction(this.label, this.icon, this.run, {this.keywords = ''});
 
@@ -73,19 +76,18 @@ class _QuickActionsDialogState extends State<QuickActionsDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
+    final c = WorkspaceColors.of(context);
     return AlertDialog(
       alignment: const Alignment(0, -.52),
-      titlePadding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
-      contentPadding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
+      titlePadding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+      contentPadding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
       title: Row(
         children: [
-          Expanded(child: Text('快捷操作', style: theme.textTheme.titleMedium)),
-          IconButton(
+          Expanded(child: Text('快捷操作', style: VfText.bodyStrong(c.ink))),
+          VfIconButton(
+            icon: Icons.close,
             tooltip: '关闭快捷操作',
             onPressed: () => Navigator.of(context).pop(),
-            icon: const Icon(Icons.close, size: 17),
           ),
         ],
       ),
@@ -104,9 +106,14 @@ class _QuickActionsDialogState extends State<QuickActionsDialog> {
               },
               child: TextField(
                 autofocus: true,
-                decoration: const InputDecoration(
+                style: VfText.body(c.ink),
+                decoration: InputDecoration(
                   hintText: '搜索操作…',
-                  prefixIcon: Icon(Icons.search),
+                  prefixIcon: const Icon(Icons.search_rounded, size: 16),
+                  prefixIconConstraints: const BoxConstraints(
+                    minWidth: 36,
+                    minHeight: 28,
+                  ),
                 ),
                 onChanged: _filter,
                 onSubmitted: (_) {
@@ -114,27 +121,50 @@ class _QuickActionsDialogState extends State<QuickActionsDialog> {
                 },
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Expanded(
               child: _matches.isEmpty
-                  ? const Center(child: Text('没有匹配的操作'))
+                  ? Center(
+                      child: Text('没有匹配的操作', style: VfText.body(c.tertiary)),
+                    )
                   : ListView.builder(
                       controller: _scroll,
                       itemExtent: _rowHeight,
                       itemCount: _matches.length,
                       itemBuilder: (context, index) {
                         final action = _matches[index];
-                        return ListTile(
-                          dense: true,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(6),
+                        final selected = index == _selected;
+                        return Material(
+                          color: selected ? c.selection : Colors.transparent,
+                          borderRadius: BorderRadius.circular(6),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            hoverColor: c.hover,
+                            onTap: () => _open(action),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    action.icon,
+                                    size: 16,
+                                    color: selected ? c.ink : c.secondary,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      action.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: VfText.body(c.ink),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                          selected: index == _selected,
-                          selectedTileColor: colors.secondaryContainer,
-                          selectedColor: colors.onSecondaryContainer,
-                          leading: Icon(action.icon, size: 19),
-                          title: Text(action.label),
-                          onTap: () => _open(action),
                         );
                       },
                     ),
@@ -142,7 +172,7 @@ class _QuickActionsDialogState extends State<QuickActionsDialog> {
             const SizedBox(height: 8),
             Text(
               '↑ ↓ 选择 · Enter 执行 · Esc 关闭',
-              style: theme.textTheme.labelSmall,
+              style: VfText.caption(c.tertiary),
             ),
           ],
         ),

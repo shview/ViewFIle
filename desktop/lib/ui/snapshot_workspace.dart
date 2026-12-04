@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../core/viewfile_core.dart';
 import 'csv_export_dialog.dart';
 import 'design.dart';
+import 'kit.dart';
 
 class SnapshotWorkspace extends StatefulWidget {
   const SnapshotWorkspace({
@@ -24,6 +25,8 @@ class SnapshotWorkspace extends StatefulWidget {
   final DesktopSnapshot? live;
   final String? activePath;
   final bool loading;
+
+  /// Opens a saved snapshot for browsing.
   final Future<void> Function(String path) onOpen;
   final Future<void> Function()? onSave;
   final Future<void> Function() onImport;
@@ -35,8 +38,13 @@ class SnapshotWorkspace extends StatefulWidget {
 }
 
 class _SnapshotWorkspaceState extends State<SnapshotWorkspace> {
-  WorkspaceColors get p => WorkspaceColors.of(context);
   static const _liveChoice = '@live';
+  static const _filters = [
+    ('all', '全部'),
+    ('added', '新增'),
+    ('removed', '删除'),
+    ('changed', '修改'),
+  ];
   String? _before;
   String? _after;
   var _filter = 'all';
@@ -115,27 +123,23 @@ class _SnapshotWorkspaceState extends State<SnapshotWorkspace> {
         'ViewFile-differences.csv',
       );
       if (destination == null || !mounted) return;
-      final written = await showCsvExportProgress(
-        context,
-        title: '导出快照差异',
-        write: (progress, cancelled) => exportSnapshotDiffCsv(
-          changes,
-          destination,
-          onProgress: progress,
-          isCancelled: () => !mounted || cancelled(),
+      final written = await DesktopActivity.instance.run(
+        () => showCsvExportProgress(
+          context,
+          title: '导出快照差异',
+          write: (progress, cancelled) => exportSnapshotDiffCsv(
+            changes,
+            destination,
+            onProgress: progress,
+            isCancelled: () => !mounted || cancelled(),
+          ),
         ),
       );
       if (written != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已导出 ${countLabel(written)} 项差异。')),
-        );
+        VfToastHost.show(context, '已导出 ${countLabel(written)} 项差异。');
       }
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('无法导出差异。$error')));
-      }
+      if (mounted) VfToastHost.show(context, '无法导出差异。$error');
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
@@ -143,18 +147,19 @@ class _SnapshotWorkspaceState extends State<SnapshotWorkspace> {
 
   @override
   Widget build(BuildContext context) {
+    final c = WorkspaceColors.of(context);
     final rows = _filter == 'all'
         ? _changes
         : _changes.where((row) => row.kind == _filter).toList();
     return LayoutBuilder(
       builder: (context, limits) {
-        final history = _history();
-        final differences = _comparison(rows);
+        final history = _history(c);
+        final differences = _comparison(c, rows);
         if (limits.maxWidth < 730) {
           return Column(
             children: [
               Expanded(flex: 4, child: history),
-              SizedBox(height: 11),
+              Divider(height: 1, thickness: 1, color: c.line),
               Expanded(flex: 5, child: differences),
             ],
           );
@@ -162,8 +167,8 @@ class _SnapshotWorkspaceState extends State<SnapshotWorkspace> {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(width: 277, child: history),
-            SizedBox(width: 12),
+            SizedBox(width: 272, child: history),
+            VerticalDivider(width: 1, thickness: 1, color: c.line),
             Expanded(child: differences),
           ],
         );
@@ -171,323 +176,401 @@ class _SnapshotWorkspaceState extends State<SnapshotWorkspace> {
     );
   }
 
-  Widget _history() {
-    return _panel(
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: EdgeInsets.all(11),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '本机快照',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                  ),
-                ),
-                IconButton(
-                  tooltip: '导入快照',
-                  onPressed: widget.loading
-                      ? null
-                      : () => unawaited(widget.onImport()),
-                  icon: Icon(Icons.file_open_outlined, size: 18, color: p.teal),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: widget.onSave == null || widget.loading
-                      ? null
-                      : () => unawaited(widget.onSave!()),
-                  icon: Icon(Icons.add, size: 16),
-                  label: Text('保存'),
-                ),
-              ],
-            ),
-          ),
-          if (widget.onLive != null)
-            ListTile(
-              dense: true,
-              visualDensity: VisualDensity.compact,
-              selected: widget.activePath == null,
-              selectedTileColor: p.selection,
-              leading: Icon(Icons.sensors, size: 20),
-              title: Text(
-                widget.live?.summary.name ?? '设备索引',
+  /// Title row of a panel: a quiet heading with its actions on the right.
+  Widget _panelHeader(
+    WorkspaceColors c,
+    String title, {
+    List<Widget> actions = const [],
+  }) {
+    return SizedBox(
+      height: 44,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.only(start: 16, end: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-              ),
-              onTap: widget.onLive,
-            ),
-          Divider(height: 1),
-          Expanded(
-            child: widget.history.isEmpty
-                ? BlankState(
-                    icon: Icons.inventory_2_outlined,
-                    title: '暂无已保存快照',
-                    detail: '同步完成后保存，用于离线浏览和比较。',
-                  )
-                : ListView.builder(
-                    itemCount: widget.history.length,
-                    itemExtent: 64,
-                    itemBuilder: (context, i) {
-                      final item = widget.history[i];
-                      final selected = item.path == widget.activePath;
-                      return ListTile(
-                        key: ValueKey(item.path),
-                        dense: true,
-                        selected: selected,
-                        selectedTileColor: p.selection,
-                        contentPadding: EdgeInsets.symmetric(horizontal: 11),
-                        title: Text(
-                          item.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        subtitle: Text(
-                          '${timeLabel(item.created)}  ${bytesLabel(item.bytes)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: metricStyle.copyWith(
-                            color: p.secondary,
-                            fontSize: 11,
-                          ),
-                        ),
-                        leading: Icon(Icons.history, size: 18),
-                        onTap: widget.loading
-                            ? null
-                            : () => unawaited(widget.onOpen(item.path)),
-                        trailing: selected
-                            ? Icon(Icons.check_rounded, size: 17, color: p.teal)
-                            : null,
-                      );
-                    },
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _comparison(List<DesktopChange> rows) {
-    final canCompare =
-        _before != null && _after != null && _before != _after && !_comparing;
-    return _panel(
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: EdgeInsets.fromLTRB(12, 12, 12, 8),
-            child: Text(
-              '对比变化',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-            ),
-          ),
-          Padding(
-            padding: EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _choice(
-                    '基准快照',
-                    _before,
-                    false,
-                    (v) => setState(() => _before = v),
-                  ),
-                ),
-                SizedBox(width: 7),
-                Icon(Icons.arrow_forward, size: 15, color: p.secondary),
-                SizedBox(width: 7),
-                Expanded(
-                  child: _choice(
-                    '目标数据',
-                    _after,
-                    true,
-                    (v) => setState(() => _after = v),
-                  ),
-                ),
-                SizedBox(width: 8),
-                FilledButton(
-                  onPressed: canCompare ? _compare : null,
-                  child: Text('比较'),
-                ),
-              ],
-            ),
-          ),
-          SizedBox(height: 8),
-          if (_comparing) LinearProgressIndicator(minHeight: 2),
-          if (_baseline != null && _target != null) ...[
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '${_baseline!.name} → ${_target!.name}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: p.secondary, fontSize: 12),
-                    ),
-                  ),
-                  Text(
-                    '${countLabel(rows.length)} 项',
-                    style: metricStyle.copyWith(fontSize: 12),
-                  ),
-                  SizedBox(width: 6),
-                  IconButton(
-                    tooltip: _exporting ? '正在导出差异' : '导出全部差异为 CSV',
-                    onPressed: _exporting || _comparing ? null : _exportDiff,
-                    icon: _exporting
-                        ? const SizedBox(
-                            width: 15,
-                            height: 15,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.download_outlined, size: 18),
-                  ),
-                ],
+                style: VfText.bodyStrong(c.ink),
               ),
             ),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-              child: Wrap(
-                spacing: 7,
-                children: [
-                  for (final (key, label) in [
-                    ('all', '全部'),
-                    ('added', '新增'),
-                    ('removed', '删除'),
-                    ('changed', '修改'),
-                  ])
-                    ChoiceChip(
-                      label: Text(label),
-                      selected: _filter == key,
-                      onSelected: (_) => setState(() => _filter = key),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                ],
-              ),
-            ),
-          ],
-          if (_error != null)
-            Padding(
-              padding: EdgeInsets.all(12),
-              child: Text(_error!, style: TextStyle(color: p.danger)),
-            ),
-          Expanded(
-            child: rows.isEmpty
-                ? BlankState(
-                    icon: Icons.compare_arrows_outlined,
-                    title: _target == null ? '选择两份数据开始比较' : '当前筛选无变化',
-                    detail: _target == null ? '目标可使用已保存快照或当前实时索引。' : null,
-                  )
-                : ListView.builder(
-                    itemExtent: 38,
-                    itemCount: rows.length,
-                    itemBuilder: (context, i) => _changeRow(rows[i], i),
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _choice(
-    String label,
-    String? value,
-    bool allowLive,
-    ValueChanged<String?> onChanged,
-  ) {
-    return InputDecorator(
-      decoration: InputDecoration(
-        labelText: label,
-        contentPadding: EdgeInsets.fromLTRB(9, 3, 7, 3),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<String>(
-          isExpanded: true,
-          isDense: true,
-          value: value,
-          onChanged: _comparing ? null : onChanged,
-          hint: Text('请选择', style: TextStyle(fontSize: 12)),
-          style: TextStyle(color: p.ink, fontSize: 12),
-          items: [
-            if (allowLive && widget.live != null)
-              DropdownMenuItem(
-                value: _liveChoice,
-                child: Text(
-                  widget.live!.summary.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            for (final item in widget.history)
-              DropdownMenuItem(
-                value: item.path,
-                child: Text(
-                  item.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
+            ...actions,
           ],
         ),
       ),
     );
   }
 
-  Widget _changeRow(DesktopChange change, int i) {
-    final (label, color) = switch (change.kind) {
-      'added' => ('新增', p.teal),
-      'removed' => ('删除', p.danger),
-      _ => ('修改', p.warning),
+  Widget _history(WorkspaceColors c) {
+    final live = widget.live;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _panelHeader(
+          c,
+          '快照',
+          actions: [
+            VfIconButton(
+              icon: Icons.file_open_outlined,
+              tooltip: '导入快照',
+              onPressed: widget.loading
+                  ? null
+                  : () => unawaited(widget.onImport()),
+            ),
+            const SizedBox(width: 2),
+            VfButton(
+              label: '保存',
+              primary: true,
+              icon: Icons.add,
+              onPressed: widget.onSave == null || widget.loading
+                  ? null
+                  : () => unawaited(widget.onSave!()),
+            ),
+          ],
+        ),
+        if (widget.onLive != null) ...[
+          _row(
+            c,
+            icon: Icons.bolt_rounded,
+            color: live == null ? c.tertiary : c.success,
+            title: live?.summary.name ?? '设备索引',
+            detail: live == null
+                ? '未连接，实时数据不可用'
+                : '${countLabel(live.summary.entries)} 项 · ${bytesLabel(live.summary.bytes)}',
+            selected: widget.activePath == null,
+            onTap: widget.loading ? null : widget.onLive,
+          ),
+          Divider(height: 1, thickness: 1, color: c.line),
+        ],
+        Expanded(
+          child: widget.history.isEmpty
+              ? const BlankState(
+                  compact: true,
+                  icon: Icons.inventory_2_outlined,
+                  title: '还没有保存的快照',
+                  detail: '同步完成后保存一份，即可离线浏览，或与实时索引比较。',
+                )
+              : ListView.builder(
+                  itemCount: widget.history.length,
+                  itemExtent: 52,
+                  itemBuilder: (context, i) {
+                    final item = widget.history[i];
+                    final selected = item.path == widget.activePath;
+                    return _row(
+                      c,
+                      key: ValueKey(item.path),
+                      icon: Icons.history_rounded,
+                      color: c.secondary,
+                      title: item.name,
+                      detail:
+                          '${timeLabel(item.created)} · ${bytesLabel(item.bytes)}',
+                      selected: selected,
+                      onTap: widget.loading
+                          ? null
+                          : () => unawaited(widget.onOpen(item.path)),
+                      trailing: selected
+                          ? Icon(Icons.check_rounded, size: 15, color: c.ink)
+                          : null,
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  /// One entry of the snapshot list: icon, name and a line of figures.
+  Widget _row(
+    WorkspaceColors c, {
+    Key? key,
+    required IconData icon,
+    required Color color,
+    required String title,
+    required String detail,
+    required bool selected,
+    VoidCallback? onTap,
+    Widget? trailing,
+  }) {
+    return Material(
+      key: key,
+      color: selected ? c.selection : Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        hoverColor: c.hover,
+        child: SizedBox(
+          height: 52,
+          child: Stack(
+            children: [
+              Padding(
+                padding: const EdgeInsetsDirectional.only(start: 16, end: 12),
+                child: Row(
+                  children: [
+                    Icon(icon, size: 16, color: color),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: VfText.body(c.ink),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            detail,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: VfText.caption(c.tertiary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (trailing != null) ...[
+                      const SizedBox(width: 8),
+                      trailing,
+                    ],
+                  ],
+                ),
+              ),
+              if (selected)
+                PositionedDirectional(
+                  start: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: 2,
+                  child: ColoredBox(color: c.interactive),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _comparison(WorkspaceColors c, List<DesktopChange> rows) {
+    final canCompare =
+        _before != null && _after != null && _before != _after && !_comparing;
+    final done = _baseline != null && _target != null;
+    int count(String kind) => kind == 'all'
+        ? _changes.length
+        : _changes.where((row) => row.kind == kind).length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _panelHeader(
+          c,
+          '对比变化',
+          actions: [
+            if (done)
+              VfIconButton(
+                icon: Icons.download_outlined,
+                tooltip: _exporting ? '正在导出差异' : '导出全部差异为 CSV',
+                onPressed: _exporting || _comparing ? null : _exportDiff,
+              ),
+          ],
+        ),
+        Padding(
+          padding: const EdgeInsetsDirectional.only(start: 16, end: 12),
+          child: Row(
+            children: [
+              Text('基准', style: VfText.caption(c.tertiary)),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _choice(c, _before, [
+                  for (final item in widget.history) (item.path, item.name),
+                ], (v) => setState(() => _before = v)),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Icon(
+                  Icons.arrow_right_alt_rounded,
+                  size: 16,
+                  color: c.tertiary,
+                ),
+              ),
+              Text('对比', style: VfText.caption(c.tertiary)),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _choice(c, _after, [
+                  if (widget.live case final live?)
+                    (_liveChoice, live.summary.name),
+                  for (final item in widget.history) (item.path, item.name),
+                ], (v) => setState(() => _after = v)),
+              ),
+              const SizedBox(width: 8),
+              VfButton(
+                label: '比较',
+                primary: true,
+                onPressed: canCompare ? _compare : null,
+              ),
+            ],
+          ),
+        ),
+        if (_comparing) ...[
+          const SizedBox(height: 10),
+          const LinearProgressIndicator(minHeight: 2),
+        ],
+        if (done) ...[
+          Padding(
+            padding: const EdgeInsetsDirectional.only(
+              start: 16,
+              end: 12,
+              top: 8,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${_baseline!.name} → ${_target!.name}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: VfText.caption(c.tertiary),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  '${countLabel(rows.length)} 项',
+                  style: VfText.caption(c.secondary),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsetsDirectional.only(
+              start: 16,
+              end: 12,
+              top: 8,
+              bottom: 10,
+            ),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final (key, label) in _filters)
+                  VfChipToggle(
+                    label: '$label ${count(key)}',
+                    selected: _filter == key,
+                    onChanged: (_) => setState(() => _filter = key),
+                  ),
+              ],
+            ),
+          ),
+        ] else
+          const SizedBox(height: 12),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: Text(_error!, style: VfText.caption(c.danger)),
+          ),
+        Divider(height: 1, thickness: 1, color: c.line),
+        Expanded(
+          child: !done || rows.isEmpty
+              ? BlankState(
+                  compact: true,
+                  icon: Icons.compare_arrows_rounded,
+                  title: !done ? '选择两份数据开始比较' : '这类变化没有条目',
+                  detail: !done ? '基准与目标各选一份快照，目标也可以是当前实时索引。' : null,
+                )
+              : ListView.builder(
+                  itemExtent: 32,
+                  itemCount: rows.length,
+                  itemBuilder: (context, i) => _changeRow(c, rows[i]),
+                ),
+        ),
+      ],
+    );
+  }
+
+  /// Snapshot picker. The choices carry the path as their value.
+  Widget _choice(
+    WorkspaceColors c,
+    String? value,
+    List<(String path, String name)> choices,
+    ValueChanged<String> onChanged,
+  ) {
+    final options = <String, String>{
+      if (value == null || !choices.any((item) => item.$1 == value)) '': '选择快照',
+      for (final (path, name) in choices) path: name,
     };
+    return VfSelect<String>(
+      value: value ?? '',
+      options: options,
+      tooltip: value,
+      onChanged: _comparing ? null : onChanged,
+    );
+  }
+
+  Widget _changeRow(WorkspaceColors c, DesktopChange change) {
+    final (label, color) = switch (change.kind) {
+      'added' => ('新增', c.success),
+      'removed' => ('删除', c.danger),
+      _ => ('修改', c.warning),
+    };
+    final before = change.before;
+    final after = change.after;
     String sizeOf(DesktopEntry? item) =>
         item == null || item.isDirectory ? '—' : bytesLabel(item.size);
-    return ColoredBox(
-      color: i.isOdd ? p.stripe : p.surface,
-      child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: 12),
+    return Tooltip(
+      message: change.path,
+      waitDuration: const Duration(milliseconds: 700),
+      child: Container(
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: c.line)),
+        ),
         child: Row(
           children: [
             SizedBox(
               width: 44,
               child: Text(
                 label,
-                style: TextStyle(
-                  color: color,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
+                style: VfText.caption(color).copyWith(
+                  fontWeight: FontWeight.w500,
+                  fontVariations: const [FontVariation.weight(500)],
                 ),
               ),
             ),
             Expanded(
-              child: Tooltip(
-                message: change.path,
-                child: Text(
-                  change.path,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12),
+              child: Text(
+                change.path,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: VfText.body(c.ink),
+              ),
+            ),
+            const SizedBox(width: 12),
+            SizedBox(
+              width: 80,
+              child: Text(
+                sizeOf(before),
+                textAlign: TextAlign.right,
+                style: VfText.caption(c.secondary),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 5),
+              child: Icon(
+                Icons.arrow_right_rounded,
+                size: 13,
+                color: c.tertiary,
+              ),
+            ),
+            SizedBox(
+              width: 80,
+              child: Text(
+                sizeOf(after),
+                textAlign: TextAlign.right,
+                style: VfText.caption(
+                  before != null && after != null && before.size != after.size
+                      ? c.ink
+                      : c.secondary,
                 ),
-              ),
-            ),
-            SizedBox(width: 6),
-            SizedBox(
-              width: 75,
-              child: Text(
-                sizeOf(change.before),
-                textAlign: TextAlign.right,
-                style: metricStyle.copyWith(color: p.secondary, fontSize: 11),
-              ),
-            ),
-            SizedBox(width: 4),
-            Icon(Icons.arrow_right, size: 14, color: p.secondary),
-            SizedBox(
-              width: 72,
-              child: Text(
-                sizeOf(change.after),
-                textAlign: TextAlign.right,
-                style: metricStyle.copyWith(color: p.ink, fontSize: 11),
               ),
             ),
           ],
@@ -495,6 +578,4 @@ class _SnapshotWorkspaceState extends State<SnapshotWorkspace> {
       ),
     );
   }
-
-  Widget _panel(Widget child) => Card.outlined(child: child);
 }

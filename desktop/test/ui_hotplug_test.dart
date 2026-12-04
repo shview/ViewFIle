@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:viewfile_desktop/core/viewfile_core.dart';
 import 'package:viewfile_desktop/main.dart';
+import 'package:viewfile_desktop/ui/kit.dart';
 
 const _phoneA = DesktopDevice('a', 'Phone A', 'device', transportId: 10);
 const _phoneB = DesktopDevice('b', 'Phone B', 'device', transportId: 20);
@@ -135,7 +136,7 @@ void main() {
       expect(adb.attempts, [_phoneA]);
       adb.present = [_phoneB];
       await _advance(tester, const Duration(seconds: 3));
-      expect(find.text('Phone B'), findsAtLeastNWidgets(1));
+      expect(find.textContaining('Phone B'), findsAtLeastNWidgets(1));
       expect(adb.attempts, [_phoneA]);
       adb.pendingFirstHandoff!.complete();
       await tester.pump();
@@ -183,9 +184,7 @@ void main() {
       expect(adb.attempts, [_phoneA]);
       await tester.tap(find.byTooltip('设备连接'));
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.widgetWithText(CheckedPopupMenuItem<String>, 'Phone B (b)'),
-      );
+      await tester.tap(find.widgetWithText(VfMenuItem<String>, 'Phone B (b)'));
       await tester.pumpAndSettle();
       expect(find.text('请在手机授权 USB 调试'), findsAtLeastNWidgets(1));
       expect(adb.attempts, [_phoneA]);
