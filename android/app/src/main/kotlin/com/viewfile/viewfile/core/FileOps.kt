@@ -271,6 +271,7 @@ object FileOps {
         val old = File(path)
         val clean = if (trimName) newName.trim() else newName
         if (!BatchRename.validName(clean)) return "文件名不合法"
+        DestructiveGuard.reject(old.absolutePath)?.let { return it }
         val tier = PrivShell.tier()
         val oldVisible = existsNoFollow(old)
         if (!oldVisible && tier == PrivShell.Tier.NONE) {
@@ -414,14 +415,27 @@ object FileOps {
     fun delete(db: SQLiteDatabase, paths: List<String>): Pair<Int, List<String>> {
         var deleted = 0
         val failed = mutableListOf<String>()
+        val batch = DeleteBatch()
         for (p in paths) {
-            if (deleteOne(db, p)) deleted++ else failed.add(p)
+            // 上级目录已经在这一批里删掉的后代不必再碰，否则会被当成删除失败。
+            if (batch.alreadyGone(p)) {
+                deleted++
+                continue
+            }
+            val wasDirectory = Engine.index.containsDir(p) || File(p).isDirectory
+            val ok = deleteOne(db, p)
+            batch.record(p, ok && wasDirectory)
+            if (ok) deleted++ else failed.add(p)
         }
         Log.i(TAG, "delete: ok=$deleted failed=${failed.size}")
         return deleted to failed
     }
 
     private fun deleteOne(db: SQLiteDatabase, p: String): Boolean {
+        if (DestructiveGuard.reject(p) != null) {
+            Log.w(TAG, "delete refused outside shared storage: $p")
+            return false
+        }
         val f = File(p)
         if (f.exists()) {
             if (deleteRecursively(f)) {
@@ -437,7 +451,8 @@ object FileOps {
             if (PrivShell.needsRealRoot(raw) && PrivShell.tier() != PrivShell.Tier.ROOT) {
                 return false  // 只有真 root 能删的位置
             }
-            if (PrivShell.run("rm -rf ${shq(raw)}").ok && !File(raw).exists()) {
+            // 特权删除前在 shell 里按真实路径再核对一次（见 DestructiveGuard）。
+            if (PrivShell.run(DestructiveGuard.guardedRemoveScript(shq(raw))).ok && !File(raw).exists()) {
                 removeRows(db, p)
                 return true
             }
@@ -499,6 +514,16 @@ object FileOps {
         for (src in paths) {
             val f = File(src)
             val target = File(destDir, f.name)
+            // 复制只读源，所以仅目标受限；移动会移走源，两端都必须在共享存储内。
+            val refused = if (move) {
+                DestructiveGuard.reject(src, target.absolutePath)
+            } else {
+                DestructiveGuard.reject(target.absolutePath)
+            }
+            if (refused != null) {
+                failed.add("$src → $refused")
+                continue
+            }
             val overlap = runCatching { TransferFiles.overlapsSource(f, target) }.getOrNull()
             if (overlap != false) {
                 failed.add(if (overlap == true) "$src → 目标与源重叠" else "$src → 无法确认目标路径")

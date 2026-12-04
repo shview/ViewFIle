@@ -1,6 +1,7 @@
 package com.viewfile.viewfile.core
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -16,11 +17,38 @@ internal object TransferFiles {
         val sourcePath = displayPath(source.absoluteFile)
         val targetPath = displayPath(target.absoluteFile)
         if (targetPath.startsWith(sourcePath)) return true
-        return displayPath(target.canonicalFile).startsWith(displayPath(source.canonicalFile))
+        return displayPath(realPath(target.absoluteFile.toPath()))
+            .startsWith(displayPath(realPath(source.absoluteFile.toPath())))
     }
 
     private fun displayPath(file: File): Path =
         File(RootScanner.toDisplay(file.toPath().normalize().toString())).toPath()
+
+    private fun displayPath(path: Path): Path =
+        File(RootScanner.toDisplay(path.normalize().toString())).toPath()
+
+    /**
+     * 解析符号链接后的路径。File.getCanonicalFile 在 Windows 上不解析链接，
+     * 别名目录就逃过了重叠检查；toRealPath 三种平台行为一致。
+     * 目标通常还不存在，所以回溯到最近的已有祖先，再把余下的段接回去。
+     */
+    private fun realPath(path: Path): Path {
+        var existing = path
+        val missing = ArrayDeque<Path>()
+        while (!Files.exists(existing, NOFOLLOW_LINKS)) {
+            val name = existing.fileName ?: break
+            val parent = existing.parent ?: break
+            missing.addFirst(name)
+            existing = parent
+        }
+        var real = try {
+            existing.toRealPath()
+        } catch (_: IOException) {
+            existing
+        }
+        for (name in missing) real = real.resolve(name)
+        return real
+    }
 
     fun copyWithoutOverwrite(source: File, target: File, removeSource: Boolean = false): CopyResult {
         val created = LinkedHashMap<Path, BasicFileAttributes?>()

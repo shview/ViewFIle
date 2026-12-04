@@ -169,16 +169,20 @@ class _StorageAnalysisPageState extends State<StorageAnalysisPage> {
 
   // ---------- 多选（与主页逻辑一致） ----------
 
-  List<_Row> get _selectableRows =>
-      _rows.where((r) => !r.loading && !r.isRoot).toList();
+  List<_Row> get _selectableRows => _rows.where(_canSelect).toList();
+
+  // 存储根目录只用于展开和统计，永远不进入多选，也就不会被批量删除或移动。
+  bool _canSelect(_Row r) => !r.loading && !r.isRoot;
 
   void _enterSelection(int idx) => setState(() {
+        if (!_canSelect(_rows[idx])) return;
         _selecting = true;
         _selected.add(_rows[idx].path);
         _anchorIdx = idx;
       });
 
   void _toggleAt(int idx) => setState(() {
+        if (!_canSelect(_rows[idx])) return;
         final p = _rows[idx].path;
         if (!_selected.remove(p)) _selected.add(p);
         _anchorIdx = idx;
@@ -191,7 +195,7 @@ class _StorageAnalysisPageState extends State<StorageAnalysisPage> {
     setState(() {
       for (var i = lo; i <= hi; i++) {
         final r = _rows[i];
-        if (!r.loading && !r.isRoot) _selected.add(r.path);
+        if (_canSelect(r)) _selected.add(r.path);
       }
     });
   }
