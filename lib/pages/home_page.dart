@@ -188,6 +188,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _tier = 'NONE'; // ROOT | SHIZUKU | NONE
   int _lastScanMs = 0;
   int _loadMs = 0;
+  int _unreadableDirs = 0; // 最近一次全量扫描里列不出内容的目录数
   bool _watcherDesiredForeground = true;
 
   // 按应用检索：{pkg, label, dirs}
@@ -323,6 +324,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _loadMs = (s['loadMs'] as num?)?.toInt() ?? _loadMs;
       _root = s['root'] == true;
       _tier = (s['tier'] as String?) ?? 'NONE';
+      _unreadableDirs = (s['unreadableDirs'] as num?)?.toInt() ?? 0;
     });
   }
 
@@ -857,6 +859,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _selectedItems.isNotEmpty &&
       _selectedItems.every((e) => e['isDir'] != true);
 
+  static const _virtualNotice = '压缩包内的条目不能单独删除、复制、移动或改名';
+
+  void _notify(String message) => ScaffoldMessenger.of(context)
+      .showSnackBar(SnackBar(content: Text(message)));
+
+  /// 压缩包内条目（虚拟路径）不能单独复制/移动/删除/改名：引擎改不了压缩包
+  /// 内部，删除甚至会“报成功”。批量操作前先剔除，返回 (可操作条目, 剔除数)
+  static (List<Map<dynamic, dynamic>>, int) _withoutVirtual(
+      List<Map<dynamic, dynamic>> items) {
+    final real = <Map<dynamic, dynamic>>[
+      for (final e in items)
+        if (!VFArchives.isVirtual(e['path'] as String? ?? '')) e,
+    ];
+    return (real, items.length - real.length);
+  }
+
   // ---------- 文件操作 ----------
 
   Future<void> _openItem(Map<dynamic, dynamic> e) async {
@@ -931,7 +949,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (total > 0) progress.value = done / total;
       }
     });
-    showDialog<void>(
+    final progressDialog = showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (context) => ValueListenableBuilder<double?>(
@@ -952,6 +970,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       ),
     );
+    // 返回键可以关掉进度框：记下它是否还开着，校验结束时只关仍然打开的进度框，
+    // 否则这次 pop 会把主页本身弹出栈（黑屏）
+    var progressOpen = true;
+    unawaited(progressDialog.whenComplete(() => progressOpen = false));
     var real = path;
     if (VFArchives.isVirtual(path)) {
       real = await VFArchives.extractFile(path) ?? '';
@@ -962,7 +984,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final totalFelt = DateTime.now().difference(tTap).inMilliseconds;
     await progressSub.cancel();
     if (!mounted) return;
-    Navigator.pop(context); // 关闭进度框
+    if (progressOpen) Navigator.pop(context); // 关闭进度框
     showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1171,10 +1193,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _batchRenameSelected() async {
     if (_selected.isEmpty) return;
+    final (items, skipped) = _withoutVirtual(_selectedItems);
+    if (skipped > 0) _notify('$_virtualNotice，已跳过 $skipped 项');
+    if (items.isEmpty) return;
     final result = await Navigator.push<BatchRenameResult>(
       context,
       MaterialPageRoute(
-        builder: (_) => BatchRenamePage(paths: _selected.toList()),
+        builder: (_) => BatchRenamePage(
+            paths: items.map((e) => e['path'] as String).toList()),
       ),
     );
     if (!mounted || result?.refresh != true) return;
@@ -1185,7 +1211,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // ---------- 复制/移动 ----------
 
   Future<void> _transferSelected({required bool move}) async {
-    final items = _selectedItems;
+    final (items, skipped) = _withoutVirtual(_selectedItems);
+    if (skipped > 0) _notify('$_virtualNotice，已跳过 $skipped 项');
     if (items.isEmpty) return;
     final dest = await Navigator.push<String>(
       context,
@@ -1220,15 +1247,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text("部分失败：${r['succeeded']} 成功，${r['failedCount']} 失败"),
+          content: Text(opFailureText(r, move ? '移动' : '复制',
+              (done, failed) => '部分失败：$done 成功，$failed 失败')),
         ),
       );
       _rerun();
     }
   }
 
-  Future<void> _confirmDelete(List<Map<dynamic, dynamic>> items) async {
-    if (items.isEmpty) return;
+  Future<void> _confirmDelete(List<Map<dynamic, dynamic>> selected) async {
+    if (selected.isEmpty) return;
+    // 压缩包内条目（虚拟路径）：引擎删不掉却会报成功，剔除后再操作
+    final (items, skipped) = _withoutVirtual(selected);
+    final note = '$_virtualNotice，已跳过 $skipped 项';
+    if (items.isEmpty) {
+      _notify(note);
+      return;
+    }
     final fileCount = items.where((e) => e['isDir'] != true).length;
     final dirCount = items.length - fileCount;
     final names = items.take(5).map((e) => e['name']).join('、');
@@ -1239,6 +1274,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         title: const Text('永久删除？'),
         content: Text(
           '将删除 $fileCount 个文件、$dirCount 个文件夹：\n$names$more\n\n'
+          '${skipped > 0 ? '$note。\n\n' : ''}'
           '此操作不可恢复。',
           style: const TextStyle(fontSize: 14),
         ),
@@ -1267,12 +1303,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _exitSelection();
       _rerun();
     } else {
-      final failedCount = (r['failedCount'] as num?)?.toInt() ?? 0;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            '部分失败：已删 ${r['deleted']} 项，失败 $failedCount 项（${r['error']}）',
-          ),
+          content: Text(opFailureText(
+            r,
+            '删除',
+            (deleted, failed) =>
+                '部分失败：已删 $deleted 项，失败 $failed 项（${r['error'] ?? '部分项目失败'}）',
+            doneKey: 'deleted',
+          )),
         ),
       );
       _rerun();
@@ -1361,10 +1400,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return PopScope(
+      // 根目录 `/` 与内部存储根一样：上面没有目录可回退，返回键直接离开页面
       canPop:
           !_selecting &&
           _appScope == null &&
-          !(_currentDir != kSdcard && !_isSearching),
+          !(_currentDir != kSdcard &&
+              _currentDir != '/' &&
+              !_isSearching),
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (_selecting) {
@@ -1759,6 +1801,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           fontSize: 10,
                         ),
                       ),
+                    // 读不了的目录（权限、系统限制）不在索引里：不提示的话，搜不到会被当成没有
+                    if (_unreadableDirs > 0)
+                      Text(
+                        '有 $_unreadableDirs 个目录无法读取，不在索引里',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontSize: 10,
+                          color: theme.colorScheme.error,
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -1900,11 +1951,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               '关于',
               onTap: () {
                 Navigator.pop(context);
-                showAboutDialog(
+                showDialog<void>(
                   context: context,
-                  applicationName: 'ViewFile',
-                  applicationVersion: '0.3.0 (M5)',
-                  applicationLegalese: 'Android 上的 Everything：即时文件搜索 + 文件管理',
+                  builder: (_) => const _AboutBox(),
                 );
               },
             ),
@@ -2035,16 +2084,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  /// [dir] 非空 = 从“在此文件夹内搜索”进入，搜索范围限定为该文件夹；
+  /// 不传则沿用搜索页上次保存的范围
   Future<void> _openSearch({
     String? dir,
     Map<String, dynamic>? appScope,
   }) async {
     _unfocus();
+    if (dir != null) {
+      // 压缩包内的目录引擎搜不了：退到压缩包所在的真实目录
+      if (VFArchives.isVirtual(dir)) {
+        final zipParent = VFArchives.splitVirtual(dir)
+            .$1
+            .substringBeforeLast('/');
+        dir = zipParent.isEmpty ? '/' : zipParent;
+      } else if (dir.isEmpty) {
+        dir = '/';
+      }
+    }
     await Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) => SearchPage(
           initialDir: dir ?? _currentDir,
+          folderScope: dir != null,
           appScope: appScope,
           onBrowse: (p) => _loadDir(p),
         ),
@@ -2729,6 +2792,39 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ),
     );
   }
+}
+
+/// 关于对话框：版本号取已安装应用的 versionName（打开时才向原生读取），
+/// 读不到时回退到内置版本号
+class _AboutBox extends StatefulWidget {
+  const _AboutBox();
+
+  @override
+  State<_AboutBox> createState() => _AboutBoxState();
+}
+
+class _AboutBoxState extends State<_AboutBox> {
+  // 读取中或读不到时为 null：对话框不显示版本一行。宁可不说，也不显示一个错的版本号。
+  String? _version;
+
+  @override
+  void initState() {
+    super.initState();
+    EngineApi().appVersion().then((v) {
+      if (mounted) {
+        setState(() => _version = (v == null || v.isEmpty) ? null : v);
+      }
+    }, onError: (Object _) {
+      if (mounted) setState(() => _version = null);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => AboutDialog(
+    applicationName: 'ViewFile',
+    applicationVersion: _version,
+    applicationLegalese: 'Android 上的 Everything：即时文件搜索 + 文件管理',
+  );
 }
 
 extension _StrX on String {

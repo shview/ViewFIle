@@ -97,7 +97,7 @@ class TipsPage extends StatelessWidget {
               Icons.android_outlined,
               'APK 管理',
               '全盘安装包按应用分组、按占用排序，多版本标红；「全选旧版本」'
-                  '按修改时间保留最新一份，其余一键清理。',
+                  '按版本号保留最高版本（读不到版本号时按修改时间），其余一键清理。',
             ),
           ]),
           _section(theme, '存储访问', [

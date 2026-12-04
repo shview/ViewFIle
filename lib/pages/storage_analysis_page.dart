@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -61,14 +62,61 @@ class _StorageAnalysisPageState extends State<StorageAnalysisPage> {
   final _selected = <String>{};
   int _anchorIdx = -1;
 
+  StreamSubscription<Map<dynamic, dynamic>>? _indexEvents;
+  Timer? _reloadTimer;
+  int _publishedRevision = -1;
+  int _indexRevision = 0; // 索引发布计数：饼图据此重载
+
   @override
   void initState() {
     super.initState();
     _rootPath = widget.initialPath;
     _piePath = _rootPath;
     _expanded.add(_rootPath);
+    _indexEvents = _api.scanEvents().listen(_onIndexEvent, onError: (_) {});
     _ensureLoad(_rootPath);
     _rebuild();
+  }
+
+  @override
+  void dispose() {
+    _reloadTimer?.cancel();
+    _indexEvents?.cancel();
+    super.dispose();
+  }
+
+  /// 索引发布后重载：首次建索引时目录大小是逐步补齐的（没有大小的文件夹被
+  /// 隐藏），删除/移动后的大小也要等新索引；连续发布合并成一次
+  void _onIndexEvent(Map<dynamic, dynamic> event) {
+    if (!mounted || event['type'] != 'indexPublished') return;
+    final revision = (event['revision'] as num?)?.toInt();
+    if (revision == null || revision <= _publishedRevision) return;
+    _publishedRevision = revision;
+    _reloadTimer?.cancel();
+    _reloadTimer = Timer(const Duration(milliseconds: 300), _reloadLoaded);
+  }
+
+  /// 原地刷新已加载的目录：保留展开状态，新数据到达前继续显示旧数据
+  Future<void> _reloadLoaded() async {
+    for (final dir in _childrenCache.keys.toList()) {
+      final kids = await _fetchKids(dir);
+      if (!mounted) return;
+      // 期间用户可能已切到别的根目录（缓存被清空）
+      if (kids != null && _childrenCache.containsKey(dir)) {
+        _childrenCache[dir] = kids;
+      }
+    }
+    setState(() {
+      ++_indexRevision;
+      // 选中的项目可能已被删除或移走
+      final known = {
+        for (final kids in _childrenCache.values)
+          for (final e in kids)
+            e['path'] as String,
+      };
+      _selected.removeWhere((p) => !known.contains(p));
+      _rebuildRaw();
+    });
   }
 
   int _sizeOf(Map<dynamic, dynamic> e) => e['isDir'] == true
@@ -92,22 +140,25 @@ class _StorageAnalysisPageState extends State<StorageAnalysisPage> {
     });
   }
 
+  /// 列目录并整理成按当前排序排好的非零子项；失败返回 null
+  Future<List<Map<dynamic, dynamic>>?> _fetchKids(String dir) async {
+    final r = await _api.listDir(dir);
+    if (r['ok'] != true) return null;
+    final kids = [
+      for (final e in (r['entries'] as List? ?? const []))
+        Map<dynamic, dynamic>.from(e),
+    ].where((e) => _sizeOf(e) > 0).toList();
+    _sortList(kids);
+    return kids;
+  }
+
   Future<void> _ensureLoad(String dir) async {
     if (_childrenCache.containsKey(dir) || _loadingDirs.contains(dir)) return;
     _loadingDirs.add(dir);
-    final r = await _api.listDir(dir);
+    final kids = await _fetchKids(dir);
     if (!mounted) return;
     _loadingDirs.remove(dir);
-    if (r['ok'] == true) {
-      final kids = [
-        for (final e in (r['entries'] as List? ?? const []))
-          Map<dynamic, dynamic>.from(e),
-      ].where((e) => _sizeOf(e) > 0).toList();
-      _sortList(kids);
-      _childrenCache[dir] = kids;
-    } else {
-      _childrenCache[dir] = const [];
-    }
+    _childrenCache[dir] = kids ?? const [];
     _rebuild();
   }
 
@@ -267,7 +318,8 @@ class _StorageAnalysisPageState extends State<StorageAnalysisPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: r['ok'] == true
           ? Text("已${move ? '移动' : '复制'} ${r['succeeded']} 项到 $dest")
-          : Text("部分失败：${r['succeeded']} 成功，${r['failedCount']} 失败"),
+          : Text(opFailureText(r, move ? '移动' : '复制',
+              (done, failed) => '部分失败：$done 成功，$failed 失败')),
     ));
     if (r['ok'] == true) _afterMutation();
   }
@@ -362,6 +414,7 @@ class _StorageAnalysisPageState extends State<StorageAnalysisPage> {
                       key: ValueKey('pie-$_piePath'),
                       path: _piePath,
                       api: _api,
+                      revision: _indexRevision,
                       onDrillDown: (p) => setState(() => _piePath = p),
                     )
                   : ListView.builder(
@@ -661,11 +714,13 @@ class _PieView extends StatefulWidget {
     required this.path,
     required this.api,
     required this.onDrillDown,
+    this.revision = 0,
   });
 
   final String path;
   final EngineApi api;
   final void Function(String) onDrillDown;
+  final int revision; // 索引发布后变化：据此重载
 
   @override
   State<_PieView> createState() => _PieViewState();
@@ -687,6 +742,13 @@ class _PieViewState extends State<_PieView> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didUpdateWidget(_PieView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 重载期间沿用旧数据（_loading 不再置回 true，不闪加载圈）
+    if (widget.revision != oldWidget.revision) _load();
   }
 
   Future<void> _load() async {

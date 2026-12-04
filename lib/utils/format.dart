@@ -16,6 +16,26 @@ String fmtDate(int msSinceEpoch) {
   return '${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
 }
 
+/// 复制 / 移动 / 删除失败时的提示文案。
+/// 引擎拒绝执行时（如扫描中：{ok:false, error:"扫描请求优先，请稍后再试"}）只有
+/// error、没有计数：直接显示原因；否则用计数按 [partial] 拼接。
+/// 无论哪种情况都不会输出 “null”。[doneKey] 是成功计数的键。
+String opFailureText(
+  Map<dynamic, dynamic> r,
+  String action,
+  String Function(int done, int failed) partial, {
+  String doneKey = 'succeeded',
+}) {
+  final done = r[doneKey];
+  final failed = r['failedCount'];
+  final error = r['error'];
+  if (error is String && error.isNotEmpty && (done == null || failed == null)) {
+    return '$action失败：$error';
+  }
+  int count(Object? value) => value is num ? value.toInt() : 0;
+  return partial(count(done), count(failed));
+}
+
 /// 按扩展名给出人类可读类型 + 图标 + 颜色。
 /// [folderColor]：文件夹图标颜色（默认跟随主题主色）
 (String, IconData, Color?) describe(String name, bool isDir,

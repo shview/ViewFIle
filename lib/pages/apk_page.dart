@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../api/engine_api.dart';
@@ -27,34 +29,62 @@ class _ApkPageState extends State<ApkPage> {
   final _selected = <String>{};
   int _pkgParsed = 0;
   int _pkgTotal = 0;
+  StreamSubscription<Map<dynamic, dynamic>>? _indexEvents;
+  Timer? _reloadTimer;
+  int _publishedRevision = -1;
+  int _loadSeq = 0; // 只采用最新一次加载的结果（加载途中又重载时丢弃旧的）
 
   @override
   void initState() {
     super.initState();
+    _indexEvents = _api.scanEvents().listen(_onIndexEvent, onError: (_) {});
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _phase = 'list');
+  @override
+  void dispose() {
+    _reloadTimer?.cancel();
+    _indexEvents?.cancel();
+    super.dispose();
+  }
+
+  /// 索引发布后重载：文件操作后引擎会延迟（约 600ms）才重新发布，删除后立刻
+  /// 重查拿到的还是旧库（已删的包又出现）；连续发布合并成一次重载
+  void _onIndexEvent(Map<dynamic, dynamic> event) {
+    if (!mounted || event['type'] != 'indexPublished') return;
+    final revision = (event['revision'] as num?)?.toInt();
+    if (revision == null || revision <= _publishedRevision) return;
+    _publishedRevision = revision;
+    _reloadTimer?.cancel();
+    _reloadTimer = Timer(
+        const Duration(milliseconds: 300), () => _load(silent: true));
+  }
+
+  /// [silent]：索引发布引起的后台重载，保留旧列表、不闪加载圈
+  Future<void> _load({bool silent = false}) async {
+    final seq = ++_loadSeq;
+    if (!silent) setState(() => _phase = 'list');
     // 全盘 APK（引擎会话，进入本页才建）
     final start = await _api.searchStart('',
         sortKey: 'size', sortDesc: true, category: 'apk', hideDot: true);
+    if (!mounted || seq != _loadSeq) return;
     final total = (start['total'] as num?)?.toInt() ?? 0;
     final id = (start['id'] as num?)?.toInt() ?? -1;
     final entries = <Map<dynamic, dynamic>>[];
     var fetched = 0;
     while (fetched < total) {
       final page = await _api.searchPage(id, fetched, 500);
+      if (!mounted || seq != _loadSeq) return;
       if (page.isEmpty) break;
       entries.addAll(page);
       fetched += page.length;
     }
-    if (!mounted) return;
-    setState(() => _phase = 'meta');
+    if (!silent) setState(() => _phase = 'meta');
 
     // 真实包名：PackageManager 读 APK 头（比文件名猜测可靠）
     final paths = entries.map((e) => e['path'] as String).toList();
     final metas = await _api.apkMeta(paths);
+    if (!mounted || seq != _loadSeq) return;
     final metaByPath = <String, Map<dynamic, dynamic>>{};
     for (final m in metas) {
       metaByPath[m['path'] as String] = m;
@@ -79,6 +109,8 @@ class _ApkPageState extends State<ApkPage> {
       setState(() {
         _groups = groups;
         _phase = null;
+        // 后台重载后，选中的安装包可能已被删除或移走
+        _selected.removeWhere((p) => !metaByPath.containsKey(p));
       });
     }
   }
@@ -272,13 +304,38 @@ class _ApkPageState extends State<ApkPage> {
   void _selectOld() {
     for (final g in _groups) {
       if (g.files.length < 2) continue;
-      final sorted = [...g.files]..sort((a, b) =>
-          ((a['mtime'] as num?)?.toInt() ?? 0)
-              .compareTo((b['mtime'] as num?)?.toInt() ?? 0));
+      // 有版本号时按真实版本保留最高版：重新下载的旧安装包修改时间更新，
+      // 按修改时间会把最新版选成待删除项；读不到版本号的组才退回修改时间
+      final byVersion = g.files
+          .every((f) => (f['ver'] as String? ?? '').trim().isNotEmpty);
+      int mtimeOf(Map<dynamic, dynamic> f) =>
+          (f['mtime'] as num?)?.toInt() ?? 0;
+      final sorted = [...g.files]..sort((a, b) {
+        final c = byVersion
+            ? _compareVersion(a['ver'] as String, b['ver'] as String)
+            : 0;
+        // 版本相同（或没有版本号）时，修改时间新的视为更新
+        return c != 0 ? c : mtimeOf(a).compareTo(mtimeOf(b));
+      });
       for (final f in sorted.take(sorted.length - 1)) {
         _selected.add(f['path'] as String);
       }
     }
+  }
+
+  /// 比较 versionName：按 . - _ 等分隔成段逐段比较，数字段按数值
+  /// （1.2.10 > 1.2.9），非数字段按字符串
+  static int _compareVersion(String a, String b) {
+    final partsA = a.split(RegExp(r'[.\-_\s+]'));
+    final partsB = b.split(RegExp(r'[.\-_\s+]'));
+    for (var i = 0; i < partsA.length || i < partsB.length; i++) {
+      final x = i < partsA.length ? partsA[i] : '';
+      final y = i < partsB.length ? partsB[i] : '';
+      final nx = int.tryParse(x), ny = int.tryParse(y);
+      final c = nx != null && ny != null ? nx.compareTo(ny) : x.compareTo(y);
+      if (c != 0) return c;
+    }
+    return 0;
   }
 
   Widget _buildGroup(ThemeData theme, _ApkGroup g) {

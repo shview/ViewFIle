@@ -212,12 +212,28 @@ class _TextPreviewPageState extends State<TextPreviewPage> {
     _scrollToCurrent();
   }
 
+  /// 等下一帧构建后再精确对齐的行号
+  int? _pendingAlignLine;
+
   void _scrollToCurrent() {
     if (_currentMatch < 0 || _currentMatch >= _matches.length) return;
-    final ctx = _matchKeys[_matches[_currentMatch].$1]?.currentContext;
+    final line = _matches[_currentMatch].$1;
+    final ctx = _matchKeys[line]?.currentContext;
     if (ctx != null) {
       Scrollable.ensureVisible(ctx, alignment: 0.3, duration: const Duration(milliseconds: 200));
+      return;
     }
+    // 目标行在视口外、ListView 还没构建它，ensureVisible 无从定位（计数在走、
+    // 页面却不动）：先按固定行高滚到估算位置让它建出来，下一帧再精确对齐
+    if (!_scrollCtl.hasClients) return;
+    _scrollCtl.jumpTo((_listPadding + line * _lineHeight)
+        .clamp(0.0, _scrollCtl.position.maxScrollExtent));
+    _pendingAlignLine = line;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_pendingAlignLine != line) return; // 期间已改跳别处
+      _pendingAlignLine = null;
+      if (mounted) _scrollToCurrent();
+    });
   }
 
   // 行号 → GlobalKey（只给含匹配的行挂 key）
@@ -390,7 +406,7 @@ class _TextPreviewPageState extends State<TextPreviewPage> {
             child: ListView.builder(
               controller: _scrollCtl,
               itemCount: _lines.length,
-              padding: const EdgeInsets.symmetric(vertical: 4),
+              padding: const EdgeInsets.symmetric(vertical: _listPadding),
               itemBuilder: (context, i) {
                 if (matchLines.contains(i)) {
                   final key = _matchKeys.putIfAbsent(i, () => GlobalKey());
@@ -431,6 +447,10 @@ class _TextPreviewPageState extends State<TextPreviewPage> {
 
   double _maxLineWidth = 0;
 
+  // 行高与上下留白固定：据此估算未构建行的滚动位置（见 _scrollToCurrent）
+  static const _lineHeight = 18.0;
+  static const _listPadding = 4.0;
+
   Widget _lineWidget(int i, List<InlineSpan>? spans, {Key? key}) {
     final line = _lines[i].isEmpty ? ' ' : _lines[i];
     final text = spans == null
@@ -438,7 +458,7 @@ class _TextPreviewPageState extends State<TextPreviewPage> {
         : Text.rich(TextSpan(style: _mono, children: spans), softWrap: false);
     return SizedBox(
       key: key,
-      height: 18,
+      height: _lineHeight,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: text,

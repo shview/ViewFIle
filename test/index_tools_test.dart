@@ -95,7 +95,7 @@ void main() {
     await tester.tap(find.text('Saved scope'));
     await tester.pumpAndSettle();
     expect(queries.last, {
-      'query': 'Report >=5mb <=20mb >2026-10-01 <=2026-10-31',
+      'query': 'Report >=5mb <=20mb >=2026-10-01 <=2026-10-31',
       'scopes': [path],
       'sortKey': 'size',
       'sortDesc': true,

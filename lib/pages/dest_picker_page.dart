@@ -119,11 +119,13 @@ class _DestPickerPageState extends State<DestPickerPage> {
     _sortDirs();
   }
 
+  /// 没有上一级可回的目录：内部存储根与文件系统根
+  bool get _atTop => _currentDir == '/storage/emulated/0' || _currentDir == '/';
+
   void _navigateUp() {
-    if (_currentDir == '/storage/emulated/0') return;
-    final parent =
-        _currentDir.substring(0, _currentDir.lastIndexOf('/'));
-    _currentDir = parent;
+    if (_atTop) return;
+    final cut = _currentDir.lastIndexOf('/');
+    _currentDir = cut <= 0 ? '/' : _currentDir.substring(0, cut);
     _load();
   }
 
@@ -144,14 +146,25 @@ class _DestPickerPageState extends State<DestPickerPage> {
         ],
       ),
     );
-    if (ok != true || ctl.text.trim().isEmpty) return;
+    if (ok != true || !mounted || ctl.text.trim().isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
     final name = ctl.text.trim();
-    final r = await _api.listDir('$_currentDir/$name');
-    if (r['ok'] == true) return; // 已存在
-    // 通过 mkdir channel 创建（复用 rename 的路径）
-    // 简化：用 listDir 探测后通过 transfer 的目标目录不存在时的自动创建
+    final path = '$_currentDir/$name';
+    // listDir 成功 = 已有同名目录
+    final r = await _api.listDir(path);
+    if (!mounted) return;
+    if (r['ok'] == true) {
+      messenger.showSnackBar(SnackBar(content: Text('新建失败：“$name”已存在')));
+      return;
+    }
     // 直接用原生 mkdir
-    await _api.mkdir('$_currentDir/$name');
+    final created = await _api.mkdir(path);
+    if (!mounted) return;
+    if (!created) {
+      messenger.showSnackBar(
+          const SnackBar(content: Text('新建文件夹失败（无权限或名称无效）')));
+      return;
+    }
     _load();
   }
 
@@ -159,7 +172,7 @@ class _DestPickerPageState extends State<DestPickerPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return PopScope(
-      canPop: _currentDir == '/storage/emulated/0',
+      canPop: _atTop,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
           _navigateUp();
@@ -176,7 +189,7 @@ class _DestPickerPageState extends State<DestPickerPage> {
             ),
             IconButton(
               tooltip: '上一级',
-              onPressed: _currentDir == '/storage/emulated/0' ? null : _navigateUp,
+              onPressed: _atTop ? null : _navigateUp,
               icon: const Icon(Icons.arrow_upward),
             ),
             if (widget.allowCreate)

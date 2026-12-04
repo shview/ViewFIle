@@ -150,6 +150,9 @@ class EngineApi {
           ?.cast<String>() ??
       const [];
 
+  /// 已安装应用的 versionName（关于对话框用）；原生读不到返回 null
+  Future<String?> appVersion() => _m.invokeMethod<String>('appVersion');
+
   /// APK 安装（root/Shizuku 静默，无特权拉系统安装器）
   Future<Map<String, dynamic>> installApk(String path) async =>
       Map<String, dynamic>.from(

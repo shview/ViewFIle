@@ -63,12 +63,16 @@ class SearchPage extends StatefulWidget {
     super.key,
     this.initialDir = _kSdcard,
     this.initialQuery = '',
+    this.folderScope = false,
     this.appScope,
     this.onBrowse,
   });
 
   final String initialDir;
   final String initialQuery;
+  /// 从“在此文件夹内搜索”进入：以 [initialDir] 为范围（当前目录），
+  /// 不沿用上次保存的范围
+  final bool folderScope;
   /// 按应用检索：{pkg, label, dirs}
   final Map<String, dynamic>? appScope;
   /// 请求主页浏览某路径（目录 / 压缩包虚拟路径）
@@ -183,13 +187,16 @@ class _SearchPageState extends State<SearchPage> {
     setState(() {
       _scopeMode = p.getInt('searchScope') ??
           (_appScope != null ? 0 : 1);
+      // “当前界面”只在本页已有结果内过滤，新开的页面没有基底：不恢复，回退到全盘
+      if (_scopeMode == 2) _scopeMode = 1;
+      if (widget.folderScope) _scopeMode = 0;
       _caseSensitive = p.getBool('searchCase') ?? false;
       final cat = p.getString('searchCategory');
       _category = (cat == null || cat.isEmpty) ? null : cat;
       _sizeMin.text = p.getString('searchSizeMin') ?? '';
       _sizeMax.text = p.getString('searchSizeMax') ?? '';
-      final d = p.getString('searchDateMode');
-      _dateMode = (d == null || d.isEmpty) ? null : d;
+      // 相对时间（今天 / 昨天 / 本周 …）不跨会话保留：隔天恢复会悄悄过滤成别的日期
+      _dateMode = null;
       _dateFrom.text = p.getString('searchDateFrom') ?? '';
       _dateTo.text = p.getString('searchDateTo') ?? '';
       _showHidden = p.getBool('showHidden') ?? false;
@@ -203,12 +210,13 @@ class _SearchPageState extends State<SearchPage> {
 
   Future<void> _saveCfg() async {
     final p = await SharedPreferences.getInstance();
-    await p.setInt('searchScope', _scopeMode);
+    // “当前界面”依赖本页当前的列表，不持久化（下次打开回退到全盘）
+    await p.setInt('searchScope', _scopeMode == 2 ? 1 : _scopeMode);
     await p.setBool('searchCase', _caseSensitive);
     await p.setString('searchCategory', _category ?? '');
     await p.setString('searchSizeMin', _sizeMin.text);
     await p.setString('searchSizeMax', _sizeMax.text);
-    await p.setString('searchDateMode', _dateMode ?? '');
+    await p.remove('searchDateMode'); // 相对时间不跨会话保留
     await p.setString('searchDateFrom', _dateFrom.text);
     await p.setString('searchDateTo', _dateTo.text);
   }
@@ -267,7 +275,8 @@ class _SearchPageState extends State<SearchPage> {
     }
     final from = _inputDate(_dateFrom);
     final to = _inputDate(_dateTo);
-    if (from != null) parts.add('>${_formatDate(from)}');
+    // 起始日用 >=：引擎把 >2024-01-01 解释为“该日结束之后”，会把当天排除
+    if (from != null) parts.add('>=${_formatDate(from)}');
     if (to != null) parts.add('<=${_formatDate(to)}');
     return parts.where((s) => s.isNotEmpty).join(' ');
   }
@@ -433,9 +442,9 @@ class _SearchPageState extends State<SearchPage> {
       _ => (null, null),
     };
     final customFrom = _inputDate(_dateFrom);
-    if (customFrom != null) {
-      final firstDay = _dateOffset(customFrom, 1);
-      if (from == null || firstDay.isAfter(from)) from = firstDay;
+    // 与引擎一致：起始日当天 0 点起（含当天）
+    if (customFrom != null && (from == null || customFrom.isAfter(from))) {
+      from = customFrom;
     }
     final customTo = _inputDate(_dateTo);
     if (customTo != null) {
@@ -562,8 +571,9 @@ class _SearchPageState extends State<SearchPage> {
       });
 
   void _selectAll() {
-    if (_sessId >= 0 && _sessTotal > 2000) {
-      final id = _sessId;
+    // 引擎会话一律取全量路径：没滚动到的页还没加载，_loadedView 只有已加载的前几页
+    final id = _sessId;
+    if (id >= 0) {
       _api.searchPaths(id).then((paths) {
         if (!mounted || _sessId != id) return;
         setState(() => _selected.addAll(paths));
@@ -571,7 +581,7 @@ class _SearchPageState extends State<SearchPage> {
       return;
     }
     setState(() {
-      _selected.addAll(_loadedView().map((e) => e['path'] as String));
+      _selected.addAll(_localResults.map((e) => e['path'] as String));
     });
   }
 
@@ -610,7 +620,20 @@ class _SearchPageState extends State<SearchPage> {
     }
   }
 
+  /// 压缩包内条目（虚拟路径）不能单独复制/移动/删除/改名：剔除并提示，
+  /// 返回可以操作的路径
+  List<String> _realPaths(List<String> paths) {
+    final real = paths.where((p) => !VFArchives.isVirtual(p)).toList();
+    if (real.length != paths.length) {
+      _notify('压缩包内的条目不能单独删除、复制、移动或改名，'
+          '已跳过 ${paths.length - real.length} 项');
+    }
+    return real;
+  }
+
   Future<void> _transferSel({required bool move}) async {
+    final paths = _realPaths(_selected.toList());
+    if (paths.isEmpty) return;
     final dest = await Navigator.push<String>(
       context,
       MaterialPageRoute(
@@ -623,15 +646,16 @@ class _SearchPageState extends State<SearchPage> {
     if (dest == null || !mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content:
-          Text('${move ? '移动' : '复制'} ${_selected.length} 项到 $dest ...'),
+          Text('${move ? '移动' : '复制'} ${paths.length} 项到 $dest ...'),
       duration: const Duration(seconds: 2),
     ));
-    final r = await _api.transfer(_selected.toList(), dest, move: move);
+    final r = await _api.transfer(paths, dest, move: move);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: r['ok'] == true
           ? Text("已${move ? '移动' : '复制'} ${r['succeeded']} 项")
-          : Text("部分失败：${r['succeeded']} 成功，${r['failedCount']} 失败"),
+          : Text(opFailureText(r, move ? '移动' : '复制',
+              (done, failed) => '部分失败：$done 成功，$failed 失败')),
     ));
     if (r['ok'] == true) {
       _exitSelection();
@@ -640,8 +664,9 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _deleteSel() async {
-    if (_selected.isEmpty) return;
-    final n = _selected.length;
+    final paths = _realPaths(_selected.toList());
+    if (paths.isEmpty) return;
+    final n = paths.length;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -661,11 +686,13 @@ class _SearchPageState extends State<SearchPage> {
       ),
     );
     if (ok != true) return;
-    final r = await _api.delete(_selected.toList());
+    final r = await _api.delete(paths);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content:
-            Text(r['ok'] == true ? '已删除 $n 项' : '部分失败：${r['error']}')));
+        content: Text(r['ok'] == true
+            ? '已删除 $n 项'
+            : opFailureText(
+                r, '删除', (_, _) => '部分失败：${r['error'] ?? '部分项目失败'}'))));
     _exitSelection();
     if (_hasQuery) _runQuery();
   }
@@ -1178,10 +1205,11 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _batchRenameSelected() async {
-    if (_selected.isEmpty) return;
+    final paths = _realPaths(_selected.toList());
+    if (paths.isEmpty) return;
     final result = await Navigator.push<BatchRenameResult>(
       context,
-      MaterialPageRoute(builder: (_) => BatchRenamePage(paths: _selected.toList())),
+      MaterialPageRoute(builder: (_) => BatchRenamePage(paths: paths)),
     );
     if (!mounted || result?.refresh != true) return;
     _exitSelection();
