@@ -47,6 +47,8 @@ class TreeWatcher(
     private var fallbackPoll: ScheduledFuture<*>? = null
     private val recentSharedPaths = LinkedHashSet<String>()
     private var installedNativePaths: Set<String> = emptySet()
+    /** 在跑的辅助进程那份清单是按这个容量选的；清单没变就不必重启。 */
+    private var watchCapacity: Int? = null
     private var rootProc: Process? = null
     private var rootProcGeneration = 0L
     private var generation = 0L
@@ -55,7 +57,8 @@ class TreeWatcher(
     @Volatile private var dirtySession = 0L // changes only across start/stop, not helper refresh
     // The following debounce state is owned exclusively by [handler]'s looper.
     private var dirtyRunnable: Runnable? = null
-    private val dirtyAccumulator = DirtyScopeAccumulator()
+    // 一次积累的脏目录先合在一起再分给两条 lane；特权区批量列举便宜，按它的上限来。
+    private val dirtyAccumulator = DirtyScopeAccumulator(MAX_PRIVILEGED_DIRTY_SYNC_SCOPE)
     private var firstDirtyAt = 0L
 
     companion object {
@@ -298,19 +301,10 @@ class TreeWatcher(
             return
         }
         if (!isDesired(requestGeneration, requireRoot = true)) return
-        // Ordinals refer to this one immutable request list for the helper's lifetime.
-        val configuredParents = configuredSharedRoots().flatMapTo(LinkedHashSet()) { root ->
-            generateSequence(dirtyParent(root), ::dirtyParent)
-                .takeWhile { IndexScope.contains(SHARED_ROOT, it) }.toList()
-        }
-        val indexed = index.directoryPaths()
-        val candidates = if (configuredParents.isEmpty()) indexed else {
-            (indexed + configuredParents).filter(eligibleDirectory).distinct()
-        }
         val cap = readWatchCapacity(useShizuku)
-        val dirs = WatcherProtocol.prioritizeDirectories(
-            candidates, hotPaths() + configuredParents, minOf(cap, NATIVE_WATCH_BUDGET), ::canPollShared,
-        )
+        val selection = selectWatchDirs(cap)
+        val candidates = selection.candidates
+        val dirs = selection.dirs
         if (dirs.isEmpty()) {
             Log.w(TAG, "native watch scope unavailable: candidates=${candidates.size} capacity=$cap")
             installMediaObserverIfCurrent(requestGeneration)
@@ -450,6 +444,7 @@ class TreeWatcher(
                     rootProcGeneration = requestGeneration
                     watchedDirCount = handshake.installed
                     installedNativePaths = dirs.toHashSet()
+                    watchCapacity = cap
                     accepted.set(true)
                     true
                 } else false
@@ -465,6 +460,11 @@ class TreeWatcher(
             Log.i(TAG, "root watcher ready via ${if (useShizuku) "shizuku" else "su"} " +
                     "($bin, requested=${handshake.requested}, installed=${handshake.installed}, " +
                     "indexed=$indexableDirectoryCount)")
+            if (handshake.installed < handshake.requested) {
+                // 少数目录装不上不影响其余目录的事件；缺口由周期性的全量发现兜住。
+                Log.w(TAG, "native watcher accepted ${handshake.installed}/${handshake.requested} " +
+                        "watched dirs, remainder covered by the periodic privileged walk")
+            }
             if (partialCoverage) installMediaObserverIfCurrent(requestGeneration)
             if (replacingCoverage) markDirty(null)
         } catch (t: Throwable) {
@@ -622,12 +622,49 @@ class TreeWatcher(
     fun refreshRootProcess(fallbackOnly: Boolean = false) {
         enqueueRefresh(this, prepare = { ticket ->
             synchronized(lifecycleLock) {
-                if (!running || !rootMode || (fallbackOnly && rootProc?.isAlive == true)) false else {
-                    generation = ticket
-                    true
+                when {
+                    !running || !rootMode -> false
+                    fallbackOnly && rootProc?.isAlive == true -> false
+                    // 清单没变就不重启：重启是一次 su，交接期间的事件会丢，还会连带一次全量发现。
+                    !fallbackOnly && watchListUnchangedLocked() -> {
+                        Log.i(TAG, "native watch list unchanged; keeping helper")
+                        false
+                    }
+                    else -> {
+                        generation = ticket
+                        true
+                    }
                 }
             }
         }) { ticket -> runRootTransition(ticket, usingShizuku) }
+    }
+
+    private class WatchSelection(val candidates: List<String>, val dirs: List<String>)
+
+    /** 该交给辅助进程的清单：热度优先，其次共享区，其余按索引顺序，到容量为止。 */
+    private fun selectWatchDirs(capacity: Int): WatchSelection {
+        // Ordinals refer to this one immutable request list for the helper's lifetime.
+        val configuredParents = configuredSharedRoots().flatMapTo(LinkedHashSet()) { root ->
+            generateSequence(dirtyParent(root), ::dirtyParent)
+                .takeWhile { IndexScope.contains(SHARED_ROOT, it) }.toList()
+        }
+        val indexed = index.directoryPaths()
+        val candidates = if (configuredParents.isEmpty()) indexed else {
+            (indexed + configuredParents).filter(eligibleDirectory).distinct()
+        }
+        val dirs = WatcherProtocol.prioritizeDirectories(
+            candidates, hotPaths() + configuredParents,
+            minOf(capacity, NATIVE_WATCH_BUDGET), ::canPollShared,
+        )
+        return WatchSelection(candidates, dirs)
+    }
+
+    /** 在跑的辅助进程覆盖的正是此刻会选出的那份清单。 */
+    private fun watchListUnchangedLocked(): Boolean {
+        val capacity = watchCapacity ?: return false
+        if (rootProc?.isAlive != true) return false
+        val dirs = selectWatchDirs(capacity).dirs
+        return dirs.isNotEmpty() && installedNativePaths == dirs.toHashSet()
     }
 
     /** 短锁只摘除已发布资源；所有可阻塞清理均在 lifecycle executor 锁外。 */

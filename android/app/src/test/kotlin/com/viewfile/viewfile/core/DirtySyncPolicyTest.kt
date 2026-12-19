@@ -312,4 +312,76 @@ class DirtySyncPolicyTest {
         assertEquals("new", resumed.config)
         assertEquals(setOf("/paused"), resumed.launch.dirtyDirectories)
     }
+
+    @Test
+    fun privilegedLaneKeepsLargeExactScopesWhileTheSharedLaneStillEscalates() {
+        val hints = (0 until 300).map { "/data/data/pkg$it" }.toSet()
+        assertTrue(planDirtyScope(hints).full)
+        val wide = planDirtyScope(hints, MAX_PRIVILEGED_DIRTY_SYNC_SCOPE)
+        assertFalse(wide.full)
+        assertTrue(wide.targets.containsAll(hints))
+        val tooMany = hints + (0 until MAX_PRIVILEGED_DIRTY_SYNC_SCOPE).map { "/data/data/over$it" }
+        assertTrue(planDirtyScope(tooMany, MAX_PRIVILEGED_DIRTY_SYNC_SCOPE).full)
+        assertEquals(null, mergeWatcherScopes(hints, setOf("/data/data/x")))
+        assertEquals(hints + "/data/data/x",
+            mergeWatcherScopes(hints, setOf("/data/data/x"), MAX_PRIVILEGED_DIRTY_SYNC_SCOPE))
+
+        val privileged = WatcherSyncConfigRouter<String>(cap = MAX_PRIVILEGED_DIRTY_SYNC_SCOPE)
+        privileged.updateConfig("ui", desiredForeground = true)
+        assertEquals(hints, privileged.offer(hints)!!.launch.dirtyDirectories)
+        val shared = WatcherSyncConfigRouter<String>()
+        shared.updateConfig("ui", desiredForeground = true)
+        val full = shared.offer(hints)!!
+        assertEquals(null, full.launch.dirtyDirectories)
+        assertEquals(MAX_DIRTY_SYNC_SCOPE, full.launch.exactBeforeFull.size)
+        assertTrue(full.launch.exactBeforeFull.all { it in hints })
+    }
+
+    @Test
+    fun fullWalkAndWatcherRefreshWaitOutTheirMinimumIntervals() {
+        assertEquals(0L, fullPrivilegedWalkWaitMs(null, now = 1_000L))
+        assertEquals(FULL_PRIVILEGED_WALK_MIN_INTERVAL_MS,
+            fullPrivilegedWalkWaitMs(1_000L, now = 1_000L))
+        assertEquals(1L, fullPrivilegedWalkWaitMs(1_000L, now = 1_000L + FULL_PRIVILEGED_WALK_MIN_INTERVAL_MS - 1))
+        assertEquals(0L, fullPrivilegedWalkWaitMs(1_000L, now = 1_000L + FULL_PRIVILEGED_WALK_MIN_INTERVAL_MS))
+        assertEquals(0L, fullPrivilegedWalkWaitMs(1_000L, now = 999_999_999L))
+
+        val throttle = WatcherRefreshThrottle(WATCHER_REFRESH_MIN_INTERVAL_MS)
+        assertEquals(WATCHER_REFRESH_DEBOUNCE_MS, throttle.delayMs(now = 5_000L))
+        throttle.refreshed(5_000L)
+        assertEquals(WATCHER_REFRESH_MIN_INTERVAL_MS, throttle.delayMs(now = 5_000L))
+        assertEquals(1_000L, throttle.delayMs(now = 5_000L + WATCHER_REFRESH_MIN_INTERVAL_MS - 1_000L))
+        assertEquals(WATCHER_REFRESH_DEBOUNCE_MS,
+            throttle.delayMs(now = 5_000L + WATCHER_REFRESH_MIN_INTERVAL_MS))
+        // 放行时记时间的是真正刷新的那次；没刷新就不该延长等待。
+        val quiet = WatcherRefreshThrottle(WATCHER_REFRESH_MIN_INTERVAL_MS)
+        quiet.delayMs(now = 5_000L)
+        quiet.delayMs(now = 5_000L)
+        assertEquals(WATCHER_REFRESH_DEBOUNCE_MS, quiet.delayMs(now = 5_000L))
+    }
+
+    @Test
+    fun reloadWindowGrowsWithThePreviousRebuildButStaysBounded() {
+        assertEquals(SYNC_RELOAD_MIN_DELAY_MS, syncReloadDelayMs(0L))
+        assertEquals(SYNC_RELOAD_MIN_DELAY_MS, syncReloadDelayMs(100L))
+        assertEquals(2_200L, syncReloadDelayMs(1_100L))
+        assertEquals(SYNC_RELOAD_MAX_DELAY_MS, syncReloadDelayMs(60_000L))
+    }
+
+    @Test
+    fun deferredFullWalkStaysPendingAndTakesLaterHintsAlongWhenKicked() {
+        // 限频路径：这次按成功结束但不放行后续，把全量留成待办；到期 kick 时带上期间来的提示。
+        val router = WatcherSyncConfigRouter<String>(cap = MAX_PRIVILEGED_DIRTY_SYNC_SCOPE)
+        router.updateConfig("ui", desiredForeground = true)
+        val full = router.offer(null)!!
+        assertEquals(null, router.offer(setOf("/data/data/later")))
+        assertEquals(null, router.complete(full, successfulAndComplete = true, allowTrailing = false).trailing)
+        assertEquals(null, router.offer(null, allowLaunch = false))
+        assertTrue(router.hasPendingExact())
+
+        val retried = router.kick()!!
+        assertEquals(null, retried.launch.dirtyDirectories)
+        assertEquals(setOf("/data/data/later"), retried.launch.exactBeforeFull)
+        assertEquals("ui", retried.config)
+    }
 }

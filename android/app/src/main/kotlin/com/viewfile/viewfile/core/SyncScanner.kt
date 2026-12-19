@@ -167,6 +167,7 @@ internal class SyncScanner(
         var visited = 0
         var completed = true
         var failures = 0
+        val unstableRetries = HashMap<String, Int>()
         while (queue.isNotEmpty() && !shouldStop()) {
             if (visited >= MAX_PRIVILEGED_DIRS) return result(targets == null && completed, queue.size)
             val pathsInBatch = ArrayList<String>()
@@ -183,7 +184,7 @@ internal class SyncScanner(
                 continue
             }
             failures = 0
-            val (listings, missing) = collected
+            val (listings, missing, unstable) = collected
             // 守卫只管定点重列：一次事件触发的重列不能凭一份列举删掉大半个目录。
             // 全量那一遍就是确认，必须应用，否则合法的大批删除会让同步永远完不成。
             val applied = reconcile(stamp, listings, guardLargeDeletion = targets != null)
@@ -196,6 +197,16 @@ internal class SyncScanner(
             }
             for (path in pathsInBatch) {
                 if (index.dirId(path) == null) queued.remove(path)
+            }
+            for (path in unstable) {
+                // 列举的时候它还在变（安装、解压中的目录很常见）：排到队尾再列一次，
+                // 连续几次都稳不下来就留到下一次同步，不让一个活跃目录拖住整轮。
+                if ((unstableRetries[path] ?: 0) >= MAX_UNSTABLE_RETRIES) completed = false
+                else {
+                    unstableRetries[path] = (unstableRetries[path] ?: 0) + 1
+                    queued.remove(path)
+                    enqueue(path)
+                }
             }
             for (path in applied.newDirs) enqueue(path)
         }
@@ -226,35 +237,28 @@ internal class SyncScanner(
         return changed.sortedWith(compareBy(String::length, { it }))
     }
 
+    /** 一次 su 列一批目录；stderr 有输出（find、stat 读不到）一律算这一批失败。 */
     private fun readPrivilegedListings(area: Area, paths: List<String>): PrivilegedListings? {
-        val command = paths.joinToString("; ") { path ->
-            val raw = RootScanner.mapDisplay(path, area.display, area.raw)
-            val dir = shq(raw)
-            val begin = PrivilegedListingParser.START
-            val missing = PrivilegedListingParser.MISSING
-            "if [ ! -d $dir ]; then printf 'B1\\n%s\\0$missing|0|0\\n' $dir; " +
-                "else before=\$(stat -c '%y|%i' $dir) || exit 1; " +
-                "printf 'B1\\n%s\\0$begin|0|0\\n' $dir || exit 1; " +
-                rootScanCommand(Area(raw, path, depth = 1), scope = scope) + " || exit 1; " +
-                "after=\$(stat -c '%y|%i' $dir) || exit 1; " +
-                "[ \"\$before\" = \"\$after\" ] || exit 1; fi"
+        val rawDirs = paths.map { RootScanner.mapDisplay(it, area.display, area.raw) }
+        val listings = PrivilegedBatchListingParser(paths.toSet()) {
+            RootScanner.mapDisplay(it, area.raw, area.display)
         }
-        val listings = PrivilegedListingParser(paths.toSet())
         val parser = RootBinaryRecordParser(listings::accept)
-        val result = PrivShell.runBinary(command, 15_000L, parser::accept)
+        val result = PrivShell.runBinary(
+            privilegedBatchListingCommand(area, rawDirs, scope), 15_000L, parser::accept)
         if (!result.ok || result.err.isNotBlank()) return null
         return runCatching {
             parser.finish()
-            val (found, missing) = listings.finish()
+            val collected = listings.finish()
             if (scope.excludedDirectories.isEmpty() && scope.excludedExtensions.isEmpty()) {
-                return@runCatching PrivilegedListings(found, missing)
+                return@runCatching collected
             }
-            PrivilegedListings(found.map { listing ->
+            collected.copy(listings = collected.listings.map { listing ->
                 listing.copy(children = listing.children.filter { child ->
                     scope.allowsDirectory("${listing.path}/${child.name}") &&
                         (child.dir || scope.allowsFile(child.name))
                 })
-            }, missing)
+            })
         }.getOrNull()
     }
 
@@ -492,7 +496,9 @@ internal class SyncScanner(
     companion object {
         private const val TAG = "ViewFile/Sync"
         private const val MAX_PRIVILEGED_DIRS = 2000
-        private const val PRIVILEGED_BATCH_SIZE = 32
+        /** 一次 su 调用列多少个目录。命令长度大约每个目录 100 字节，128 个远低于单个参数的上限。 */
+        internal const val PRIVILEGED_BATCH_SIZE = 128
+        private const val MAX_UNSTABLE_RETRIES = 2
         internal fun inRoot(path: String, root: String): Boolean = path == root || path.startsWith("$root/")
     }
 }

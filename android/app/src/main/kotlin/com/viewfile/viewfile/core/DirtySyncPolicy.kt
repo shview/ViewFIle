@@ -1,9 +1,34 @@
 package com.viewfile.viewfile.core
 
 internal const val MAX_DIRTY_SYNC_SCOPE = 256
+/** 特权区一次调用能列一批目录（SyncScanner.PRIVILEGED_BATCH_SIZE），精确重列的上限可以比共享区宽。 */
+internal const val MAX_PRIVILEGED_DIRTY_SYNC_SCOPE = 1024
 internal const val MAX_SCOPED_ROOT_SHELL_CALLS = 16
 internal const val WATCHER_DISPATCH_QUIET_MS = 650L
 internal const val WATCHER_SETTLE_QUIET_MS = 2500L
+
+/** 特权区全量发现要把所有目录走一遍（七万多个目录约 20 秒），两次之间至少隔这么久。 */
+internal const val FULL_PRIVILEGED_WALK_MIN_INTERVAL_MS = 5 * 60_000L
+/** 刷新监听清单要重启 root 辅助进程：固定去抖之外，两次刷新至少隔这么久。 */
+internal const val WATCHER_REFRESH_DEBOUNCE_MS = 750L
+internal const val WATCHER_REFRESH_MIN_INTERVAL_MS = 30_000L
+/** 同步提交后到重建内存索引之间等多久：上一次重建越慢，越值得多攒一会儿。 */
+internal const val SYNC_RELOAD_MIN_DELAY_MS = 600L
+internal const val SYNC_RELOAD_MAX_DELAY_MS = 5_000L
+
+/** 距离上一次（[lastAt] 为 null 表示还没做过）满 [minIntervalMs] 还要等多久。 */
+internal fun throttleWaitMs(lastAt: Long?, minIntervalMs: Long, now: Long): Long =
+    if (lastAt == null) 0L else (lastAt + minIntervalMs - now).coerceAtLeast(0L)
+
+internal fun fullPrivilegedWalkWaitMs(lastCompletedAt: Long?, now: Long): Long =
+    throttleWaitMs(lastCompletedAt, FULL_PRIVILEGED_WALK_MIN_INTERVAL_MS, now)
+
+internal fun watcherRefreshDelayMs(lastRefreshAt: Long?, now: Long): Long =
+    maxOf(WATCHER_REFRESH_DEBOUNCE_MS,
+        throttleWaitMs(lastRefreshAt, WATCHER_REFRESH_MIN_INTERVAL_MS, now))
+
+internal fun syncReloadDelayMs(lastReloadMs: Long): Long =
+    (lastReloadMs * 2).coerceIn(SYNC_RELOAD_MIN_DELAY_MS, SYNC_RELOAD_MAX_DELAY_MS)
 
 data class WatcherDirtyActivity(val sourceId: Long, val atElapsedMs: Long)
 
@@ -18,12 +43,16 @@ internal fun acceptWatcherActivityAt(
 ): Long? = if (activeSource == signalSource) maxOf(previousAt, signalAt) else null
 
 /** null is full scope and dominates; bounded union prevents an unbounded retained settle set. */
-internal fun mergeWatcherScopes(first: Set<String>?, second: Set<String>?): Set<String>? {
+internal fun mergeWatcherScopes(
+    first: Set<String>?,
+    second: Set<String>?,
+    cap: Int = MAX_DIRTY_SYNC_SCOPE,
+): Set<String>? {
     if (first == null || second == null) return null
     val merged = LinkedHashSet<String>(first.size + second.size)
     merged.addAll(first)
     merged.addAll(second)
-    return merged.takeIf { it.size <= MAX_DIRTY_SYNC_SCOPE }
+    return merged.takeIf { it.size <= cap }
 }
 
 enum class WatcherMode { MEDIA, SU, SHIZUKU }
@@ -198,7 +227,10 @@ internal enum class WatcherSyncCause { EVENT, TRAILING, RECOVERY, SETTLE }
  * A failed scoped run gets exactly one immediate full recovery; failed full
  * remains sticky until a later event/lifecycle/manual kick, never busy-loops.
  */
-internal class WatcherSyncCoalescer {
+internal class WatcherSyncCoalescer(
+    /** 超过上限的精确范围退成全量；特权区批量列举便宜，上限比共享区宽。 */
+    private val cap: Int = MAX_DIRTY_SYNC_SCOPE,
+) {
     private var running = false
     private var pending = false
     private var pendingFull = false
@@ -260,7 +292,7 @@ internal class WatcherSyncCoalescer {
             pendingFull = true
         } else {
             pendingDirty.addAll(dirtyDirectories)
-            while (pendingDirty.size > MAX_DIRTY_SYNC_SCOPE) {
+            while (pendingDirty.size > cap) {
                 pendingFull = true
                 pendingDirty.remove(pendingDirty.first())
             }
@@ -304,9 +336,21 @@ internal data class RoutedWatcherSyncCompletion<C>(
     val trailing: RoutedWatcherSync<C>?,
 )
 
+/** 固定去抖之外的最短间隔；放行时记下时间。 */
+internal class WatcherRefreshThrottle(private val minIntervalMs: Long) {
+    private var lastRefreshAt: Long? = null
+
+    fun delayMs(now: Long): Long = maxOf(WATCHER_REFRESH_DEBOUNCE_MS,
+        throttleWaitMs(lastRefreshAt, minIntervalMs, now))
+
+    fun refreshed(now: Long) {
+        lastRefreshAt = now
+    }
+}
+
 /** Binds every newly launched scope to the latest foreground configuration. */
-internal class WatcherSyncConfigRouter<C> {
-    private val coalescer = WatcherSyncCoalescer()
+internal class WatcherSyncConfigRouter<C>(cap: Int = MAX_DIRTY_SYNC_SCOPE) {
+    private val coalescer = WatcherSyncCoalescer(cap)
     private var config: C? = null
     private var desiredForeground = false
 
@@ -316,8 +360,10 @@ internal class WatcherSyncConfigRouter<C> {
         return kick()
     }
 
+    /** [allowLaunch] 为 false 时只登记待办：留给稍后的 [kick]。 */
     fun offer(
         dirtyDirectories: Set<String>?,
+        allowLaunch: Boolean = true,
         cause: WatcherSyncCause = WatcherSyncCause.EVENT,
         settleCoalesced: Boolean = false,
         settleCancelled: Boolean = false,
@@ -328,7 +374,7 @@ internal class WatcherSyncConfigRouter<C> {
         val current = config
         val launch = coalescer.submit(
             dirtyDirectories,
-            allowLaunch = desiredForeground && current != null,
+            allowLaunch = allowLaunch && desiredForeground && current != null,
             cause = cause,
             settleCoalesced = settleCoalesced,
             settleCancelled = settleCancelled,
@@ -360,6 +406,9 @@ internal class WatcherSyncConfigRouter<C> {
     }
 
     fun hasPendingExact(): Boolean = coalescer.hasPendingExact()
+
+    /** 当前前台配置；不在前台时为 null，同步结果不该再回给过期的界面。 */
+    fun notifyConfig(): C? = config.takeIf { desiredForeground }
 
     fun kick(): RoutedWatcherSync<C>? {
         val current = config

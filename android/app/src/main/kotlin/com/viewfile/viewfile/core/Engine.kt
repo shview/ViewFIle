@@ -193,6 +193,7 @@ object Engine {
         val start = SystemClock.elapsedRealtime()
         val prepared = index.prepare(db)
         loadMs = SystemClock.elapsedRealtime() - start
+        lastSyncReloadMs = loadMs
         return publish(prepared, reason)
     }
 
@@ -664,7 +665,8 @@ object Engine {
             cb?.invoke(mapOf("ok" to true, "scopeComplete" to true))
             return
         }
-        val scope = planDirtyScope(dirty)
+        val scope = planDirtyScope(dirty, if (!shared && privileged) MAX_PRIVILEGED_DIRTY_SYNC_SCOPE
+            else MAX_DIRTY_SYNC_SCOPE)
         val yieldStamp = if (desktopWatching && shared && !privileged && dirtyDirectories == null) {
             synchronized(watcherLock) {
                 sharedDirtyGeneration.get() to sharedWatcherRouter.hasPendingExact()
@@ -766,6 +768,12 @@ object Engine {
                 val deferred = rootResults.values.sumOf { it.deferred }
                 Log.i("ViewFile/Sync", "reconcile complete=$complete elapsed=$elapsed ms " +
                     "+$added -$removed ~$updated dirs=$directories deferred=$deferred sharedYielded=$sharedYielded")
+                // 只有真正走完的特权区全量发现才算“刚做过”（手动同步也算）；失败的会在下一次事件到来时立刻重来。
+                if (dirtyDirectories == null && privileged && complete && (config.rootEnabled ?: rootIndex)) {
+                    synchronized(watcherLock) {
+                        lastFullPrivilegedWalk = generation to SystemClock.elapsedRealtime()
+                    }
+                }
                 cb?.invoke(mapOf(
                     "ok" to true, "added" to added, "removed" to removed, "updated" to updated,
                     "directoryChanged" to (directories > 0), "dirAddedRemoved" to directories,
@@ -854,8 +862,12 @@ object Engine {
         val deepData: Boolean,
         val onSynced: (Map<String, Any?>) -> Unit,
     )
-    private val watcherSyncRouter = WatcherSyncConfigRouter<WatcherSyncConfig>()
+    private val watcherSyncRouter = WatcherSyncConfigRouter<WatcherSyncConfig>(
+        cap = MAX_PRIVILEGED_DIRTY_SYNC_SCOPE)
     private val sharedWatcherRouter = WatcherSyncConfigRouter<WatcherSyncConfig>()
+    /** 最近一次特权区全量发现完成时的索引代次与时刻；换库、暂停监听后不再算数。 */
+    private var lastFullPrivilegedWalk: Pair<Long, Long>? = null
+    private var fullWalkRetryTask: ScheduledFuture<*>? = null
     private var watcherPrivilegedRoots: List<String>? = null
     private val sharedDirectoryHints = LinkedHashSet<String>()
     private val rebuildReplayHints = LinkedHashSet<String>()
@@ -1152,7 +1164,8 @@ object Engine {
                 if (scope?.isEmpty() == true || (!sharedLane && roots?.isEmpty() == true)) return null
                 val router = if (sharedLane) sharedWatcherRouter else watcherSyncRouter
                 if (!watcherSettlePending || watcherSettleShared != sharedLane) return router.offer(scope)
-                val merged = mergeWatcherScopes(watcherSettleScope, scope)
+                val merged = mergeWatcherScopes(watcherSettleScope, scope,
+                    cap = if (sharedLane) MAX_DIRTY_SYNC_SCOPE else MAX_PRIVILEGED_DIRTY_SYNC_SCOPE)
                 val deferred = watcherSettleDeferredByActivity
                 cancelWatcherSettleLocked(retain = false, reason = "new-dirty")
                 return router.offer(merged, settleCoalesced = true, settleCancelled = true,
@@ -1168,9 +1181,15 @@ object Engine {
         val launch = work.launch
         val config = work.config
         val lane = if (shared) "shared" else "root"
+        val fullWalkWaitMs = if (!shared && launch.dirtyDirectories == null) synchronized(watcherLock) {
+            fullPrivilegedWalkWaitMs(
+                lastFullPrivilegedWalk?.takeIf { it.first == activeGeneration.get() }?.second,
+                SystemClock.elapsedRealtime())
+        } else 0L
         Log.i("ViewFile/Watch", "watcher sync launch lane=$lane scope=" +
             (launch.dirtyDirectories?.size?.toString() ?: "full") +
-            " cause=" + launch.cause.name.lowercase())
+            " cause=" + launch.cause.name.lowercase() +
+            (if (fullWalkWaitMs > 0) " fullWalkThrottled=$fullWalkWaitMs" else ""))
         val onComplete: (Map<String, Any?>) -> Unit = { out ->
             val complete = out["ok"] == true && out["scopeComplete"] == true
             val completion = synchronized(watcherLock) {
@@ -1194,9 +1213,46 @@ object Engine {
                 allowDeferredContinuation = paths == null && !shared, internalContinuation = false,
                 dirtyDirectories = paths, shared = shared, privileged = !shared, cb = cb)
         }
-        // The probe lane is FIFO. Exact follow-up can publish before directory discovery.
-        for (chunk in launch.exactBeforeFull.chunked(64)) runScope(chunk.toSet())
-        runScope(launch.dirtyDirectories, onComplete)
+        val chunks = launch.exactBeforeFull.chunked(SyncScanner.PRIVILEGED_BATCH_SIZE)
+        if (fullWalkWaitMs <= 0) {
+            // The probe lane is FIFO. Exact follow-up can publish before directory discovery.
+            for (chunk in chunks) runScope(chunk.toSet())
+            runScope(launch.dirtyDirectories, onComplete)
+            return
+        }
+        // 全量发现刚做过（一次要遍历所有特权目录）：这一轮只跑精确重列，全量留到限频
+        // 到期再补。期间来的新提示照常合并进这份待办，不会被丢掉。
+        fun deferFullWalk() {
+            synchronized(watcherLock) {
+                watcherSyncRouter.complete(work, successfulAndComplete = true, allowTrailing = false)
+                watcherSyncRouter.offer(null, allowLaunch = false)
+                if (fullWalkRetryTask?.isDone != false) {
+                    fullWalkRetryTask = syncReloadScheduler.schedule(
+                        { retryPendingWatcherSync() }, fullWalkWaitMs, TimeUnit.MILLISECONDS)
+                }
+            }
+            Log.i("ViewFile/Watch", "watcher sync deferred lane=$lane " +
+                "fullWalkThrottledMs=$fullWalkWaitMs exact=${launch.exactBeforeFull.size}")
+        }
+        if (chunks.isEmpty()) {
+            deferFullWalk()
+            return
+        }
+        val pendingChunks = AtomicInteger(chunks.size)
+        val fullLaunched = AtomicBoolean(false)
+        for (chunk in chunks) runScope(chunk.toSet()) { out ->
+            // 全量延后了，精确重列的结果得在这里交代给界面。
+            if (out["ok"] == true) {
+                synchronized(watcherLock) { watcherSyncRouter.notifyConfig() }?.onSynced(
+                    out + mapOf("lane" to lane, "cause" to launch.cause.name.lowercase()))
+            }
+            if (out["scopeComplete"] != true) {
+                // 没列全（大批删除被守卫拦下，或者读不到）：全量就是确认，照旧现在就跑。
+                if (fullLaunched.compareAndSet(false, true)) runScope(null, onComplete)
+            } else if (pendingChunks.decrementAndGet() == 0 && !fullLaunched.get()) {
+                deferFullWalk()
+            }
+        }
     }
 
     private fun retryPendingWatcherSync() {
@@ -1222,6 +1278,10 @@ object Engine {
         sharedWatcherRouter.updateConfig(null, desiredForeground = false)
         watcherPrivilegedRoots = null
         currentWatcherConfig = null
+        // 暂停期间没有监听，回来后的第一次全量发现不能被限频挡住。
+        lastFullPrivilegedWalk = null
+        fullWalkRetryTask?.cancel(false)
+        fullWalkRetryTask = null
         cancelWatcherSettleLocked(retain = true, reason = "pause")
         watcherActiveActivitySource = Long.MIN_VALUE
         watcherLatestActivitySignal.set(null)
@@ -1261,7 +1321,9 @@ object Engine {
     private var reloadPending = false
     private var reloadRequired = false
     private var desktopBaselineRequested = false
+    @Volatile private var lastSyncReloadMs = 0L
     private var watcherRefreshTask: ScheduledFuture<*>? = null
+    private val watcherRefreshThrottle = WatcherRefreshThrottle(WATCHER_REFRESH_MIN_INTERVAL_MS)
 
     private fun desktopCanDeferMobileReload(): Boolean =
         desktopWatching && !watcherForegroundState.desiredForeground && desktopCapture != null &&
@@ -1274,6 +1336,7 @@ object Engine {
         if (forceDesktopBaseline) desktopBaselineRequested = true
         if (reloadPending || exportPinsOlderIndex() || desktopCanDeferMobileReload()) return
         reloadPending = true
+        // 大索引重建一次要一秒多：按上一次的耗时放宽合并窗口，别在连成一串的提交里反复重建。
         syncReloadScheduler.schedule({
             scanExec.execute {
                 reloadPending = false
@@ -1289,12 +1352,17 @@ object Engine {
                         .onFailure { Log.w("ViewFile/Ops", "deferred index reload failed", it) }
                 }
             }
-        }, 600, TimeUnit.MILLISECONDS)
+        }, syncReloadDelayMs(lastSyncReloadMs), TimeUnit.MILLISECONDS)
     }
 
-    private fun requestWatcherRefresh() {
-        if (watcherRefreshTask?.isDone == false) return
-        watcherRefreshTask = syncReloadScheduler.schedule(::refreshCurrentWatcher, 750, TimeUnit.MILLISECONDS)
+    private fun requestWatcherRefresh() = synchronized(watcherLock) {
+        if (watcherRefreshTask?.isDone == false) return@synchronized
+        // 重启辅助进程是一次 su，还会丢交接期间的事件：去抖之外再限频，
+        // 新目录不断出现时才不会每次同步都重启一遍。
+        watcherRefreshTask = syncReloadScheduler.schedule({
+            watcherRefreshThrottle.refreshed(SystemClock.elapsedRealtime())
+            refreshCurrentWatcher()
+        }, watcherRefreshThrottle.delayMs(SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS)
     }
 
     fun opAsync(

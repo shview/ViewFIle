@@ -309,6 +309,7 @@ class _DesktopSearchServer {
   _SearchJob? _queued;
   final _updates = <(int, Map<int, DesktopEntry?>)>[];
   bool _busy = false;
+  Completer<void>? _idleWaiters;
   (Object, List<DesktopEntry>)? _cache;
   (bool, List<int>)? _nameOrder;
 
@@ -323,6 +324,7 @@ class _DesktopSearchServer {
         }
       case ('ready', int revision):
         _revision = revision;
+        unawaited(_warmUp(_dataset, revision));
       case ('delta', int revision, final Map<int, DesktopEntry?> delta):
         _updates.add((revision, delta));
         if (!_busy) _applyUpdates();
@@ -401,7 +403,47 @@ class _DesktopSearchServer {
       }
     } finally {
       _busy = false;
+      _idleWaiters?.complete();
+      _idleWaiters = null;
     }
+  }
+
+  /// 排队的查询都处理完之后再继续；闲着的时候就是下一个事件循环。
+  Future<void> _whenIdle() {
+    if (!_busy && _queued == null) return Future<void>.value();
+    return (_idleWaiters ??= Completer<void>()).future;
+  }
+
+  /// 预排每个小步之后让出到事件队列：已经在路上的查询先被处理，
+  /// 有查询排队或正在处理时等它结束。不能用已完成的 Future——那样续体走微任务，
+  /// 会抢在查询消息前面把整段预排跑完。
+  Future<void> _yieldToQueries() async {
+    await Future<void>.delayed(Duration.zero);
+    if (_busy || _queued != null) await _whenIdle();
+  }
+
+  /// 索引到了就在后台把全局名称顺序排好：否则第一条范围大的搜索要把全部条目现排一次
+  /// （三十多万行约 1.5 秒）。有查询就让路，处理完再续上；数据换了或者顺序已经
+  /// 有人排好就停。小索引第一次搜索本来就快，不值得。
+  Future<void> _warmUp(_DesktopSearchDataset dataset, int revision) async {
+    if (dataset.rows.length < 50000) return;
+    var seen = 0;
+    for (final row in dataset.rows.values) {
+      dataset.lowerName(row.name);
+      if (++seen % 32768 == 0) {
+        await _yieldToQueries();
+        if (!identical(dataset, _dataset) || _revision != revision) return;
+      }
+    }
+    await _yieldToQueries();
+    if (!identical(dataset, _dataset) ||
+        _revision != revision ||
+        _nameOrder != null) {
+      return;
+    }
+    final all = dataset.rows.values.toList(growable: false);
+    _sortRowsByName(all, dataset, descending: false, foldersFirst: false);
+    _nameOrder = (false, [for (final row in all) row.id]);
   }
 
   Future<void> _search(_SearchJob job) async {
@@ -523,16 +565,34 @@ void _sortSearchRows(
             compareValue(pathKeys[a.id]!.compareTo(pathKeys[b.id]!), a, b),
       );
     default:
-      final named = [
-        for (final row in hits) (dataset.lowerName(row.name), row),
-      ];
-      named.sort(
-        (a, b) =>
-            compareFolder(a.$2, b.$2) ??
-            compareValue(a.$1.compareTo(b.$1), a.$2, b.$2),
+      _sortRowsByName(
+        hits,
+        dataset,
+        descending: descending,
+        foldersFirst: browse,
       );
-      for (var i = 0; i < named.length; i++) {
-        hits[i] = named[i].$2;
-      }
+  }
+}
+
+/// 按折叠后的名字排序，平局按 id；[foldersFirst] 只在纯浏览（没有任何筛选条件）时用。
+void _sortRowsByName(
+  List<DesktopEntry> rows,
+  _DesktopSearchDataset dataset, {
+  required bool descending,
+  required bool foldersFirst,
+}) {
+  final named = [
+    for (final row in rows) (dataset.lowerName(row.name), row),
+  ];
+  named.sort((a, b) {
+    if (foldersFirst && a.$2.isDirectory != b.$2.isDirectory) {
+      return a.$2.isDirectory ? -1 : 1;
+    }
+    final order = a.$1.compareTo(b.$1);
+    if (order != 0) return descending ? -order : order;
+    return descending ? b.$2.id.compareTo(a.$2.id) : a.$2.id.compareTo(b.$2.id);
+  });
+  for (var i = 0; i < named.length; i++) {
+    rows[i] = named[i].$2;
   }
 }

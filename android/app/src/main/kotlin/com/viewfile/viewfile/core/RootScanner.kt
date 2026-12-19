@@ -158,7 +158,17 @@ internal fun rootScanCommand(
 ): String {
     val depth = if (area.depth > 0) " -maxdepth ${area.depth}" else ""
     val types = if (directoriesOnly) "-type d" else "\\( -type d -o -type f \\)"
-    val prune = scope.rawExclusions(area).joinToString(" -o ") { path ->
+    val emit = rootBatchStatScript()
+    return "set -o pipefail || exit 1; " +
+            "/system/bin/find ${shq(area.raw)}$depth ${rootPruneExpression(scope.rawExclusions(area))}" +
+            "$types -print0 | " +
+            "/system/bin/xargs -0 -r -n ${RootBinaryRecordParser.MAX_BATCH} " +
+            "/system/bin/sh -c ${shq(emit)} viewfile-stat"
+}
+
+/** `-path 排除目录 -prune -o` 前缀；没有排除目录时是空串。 */
+internal fun rootPruneExpression(exclusions: List<String>): String =
+    exclusions.joinToString(" -o ") { path ->
         val literal = buildString {
             for (char in path) {
                 if (char in "\\*?[]") append('\\')
@@ -167,20 +177,20 @@ internal fun rootScanCommand(
         }
         "-path ${shq(literal)}"
     }.let { if (it.isEmpty()) "" else "\\( $it \\) -prune -o " }
-    val emit = rootBatchStatScript()
-    return "set -o pipefail || exit 1; " +
-            "/system/bin/find ${shq(area.raw)}$depth $prune$types -print0 | " +
-            "/system/bin/xargs -0 -r -n ${RootBinaryRecordParser.MAX_BATCH} " +
-            "/system/bin/sh -c ${shq(emit)} viewfile-stat"
-}
+
+/** 扫描记录用的 stat 格式：类型|大小|修改时间（秒）。 */
+internal const val ROOT_STAT_FORMAT = "%F|%s|%Y"
+
+/** 目录探针用的格式：类型字段带上纳秒修改时间，大小字段放 inode。 */
+internal const val ROOT_PROBE_STAT_FORMAT = "%F.%y|%i|%Y"
 
 /**
  * xargs 对每一批路径执行的脚本：先报数、报路径，再给出每个路径的元数据。
  * 先整批 stat；有条目在 find 和 stat 之间消失时 stat 会失败，这时逐个来。
  * 已经不在的记为 [RootBinaryRecordParser.GONE]，还在却读不到的才让整批失败。
  */
-internal fun rootBatchStatScript(): String {
-    val stat = "/system/bin/stat -c '%F|%s|%Y'"
+internal fun rootBatchStatScript(statFormat: String = ROOT_STAT_FORMAT): String {
+    val stat = "/system/bin/stat -c '$statFormat'"
     return "printf 'B%s\\n' \"\$#\" && printf '%s\\0' \"\$@\" && " +
             "{ out=\$($stat \"\$@\" 2>&1) && printf '%s\\n' \"\$out\"; } || " +
             "for f do out=\$($stat \"\$f\" 2>&1); if [ \$? -eq 0 ]; then printf '%s\\n' \"\$out\"; " +

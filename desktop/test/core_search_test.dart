@@ -179,6 +179,63 @@ void main() {
     expect(fresh.total, count - 1);
   });
 
+  test('dense searches stay correct while the name order is warmed', () async {
+    // 六万行，过了后台预排的门槛。第一条搜索紧跟在索引送达之后发出，
+    // 此时后台正在折叠名字；它要让路，处理完查询再续上。
+    const count = 60000;
+    final index = DesktopIndex('warm', 1, {
+      for (var id = 1; id <= count; id++)
+        id: DesktopEntry(
+          id,
+          0,
+          'File-${(id * 7919) % count}-$id.TXT',
+          false,
+          id,
+          0,
+        ),
+    });
+    addTearDown(index.disposeSearch);
+    int byName(int a, int b) {
+      final order = index.entries[a]!.name.toLowerCase().compareTo(
+        index.entries[b]!.name.toLowerCase(),
+      );
+      return order != 0 ? order : a.compareTo(b);
+    }
+
+    final expected = index.entries.keys.toList()..sort(byName);
+    const dense = DesktopSearch(query: 'file-');
+    final first = await index.searchPage(dense, limit: 40);
+    expect(first.total, count);
+    expect(first.rows.map((row) => row.id), expected.take(40));
+
+    // 等后台预排结束再查：升序、降序都和第一次一致。
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final again = await index.searchPage(dense, limit: 40);
+    expect(again.rows.map((row) => row.id), expected.take(40));
+    final newest = await index.searchPage(
+      const DesktopSearch(query: 'file-', descending: true),
+      limit: 40,
+    );
+    expect(newest.rows.map((row) => row.id), expected.reversed.take(40));
+
+    // 预排之后来了增量：排好的顺序作废，重建后的结果照样正确。
+    index.apply(2, count, const {
+      5: DesktopEntry(5, 0, 'AAA-new.txt', false, 5, 0),
+    });
+    final remaining = index.entries.keys.where((id) => id != 5).toList()
+      ..sort(byName);
+    final afterDelta = await index.searchPage(dense, limit: 40);
+    expect(afterDelta.total, count - 1);
+    expect(afterDelta.rows.map((row) => row.id), remaining.take(40));
+    expect(
+      (await index.searchPage(
+        const DesktopSearch(query: 'aaa-new'),
+        limit: 40,
+      )).rows.single.id,
+      5,
+    );
+  });
+
   test('new bookmark fields roundtrip and old bookmarks still load', () {
     const before = DesktopBookmark(
       name: 'scan',

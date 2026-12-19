@@ -56,13 +56,16 @@ class IndexRevisionTest {
         val dir = "/data/data/dir"
         val nested = "/data/data/dir/\nchild "
         val missing = "/data/data/gone"
-        val parser = PrivilegedListingParser(setOf(dir, nested, missing))
-        parser.accept(RootBinaryRecord(dir, PrivilegedListingParser.START, 0, 0))
-        parser.accept(RootBinaryRecord(dir, "directory", 0, 1000))
-        parser.accept(RootBinaryRecord(nested, "directory", 0, 1000))
-        parser.accept(RootBinaryRecord(nested, PrivilegedListingParser.START, 0, 0))
-        parser.accept(RootBinaryRecord(nested, "directory", 0, 1000))
-        parser.accept(RootBinaryRecord(missing, PrivilegedListingParser.MISSING, 0, 0))
+        val parser = listingParser(dir, nested, missing)
+        parser.accept(privilegedSection(0))
+        parser.accept(privilegedRecord(dir, PROBE_A))
+        parser.accept(privilegedRecord(nested, PROBE_B))
+        parser.accept(privilegedRecord(missing, "gone|0|0"))
+        parser.accept(privilegedSection(1))
+        parser.accept(privilegedRecord(nested, "directory|0|1000"))
+        parser.accept(privilegedSection(2))
+        parser.accept(privilegedRecord(dir, PROBE_A))
+        parser.accept(privilegedRecord(nested, PROBE_B))
 
         val result = parser.finish()
         assertEquals("\nchild ", result.listings[0].children.single().name)
@@ -84,8 +87,10 @@ class IndexRevisionTest {
     @Test(expected = IllegalStateException::class)
     fun incompletePrivilegedListingCannotApproveDeletion() {
         val dir = "/data/data/dir"
-        val parser = PrivilegedListingParser(setOf(dir))
-        parser.accept(RootBinaryRecord(dir, PrivilegedListingParser.START, 0, 0))
+        val parser = listingParser(dir)
+        parser.accept(privilegedSection(0))
+        parser.accept(privilegedRecord(dir, PROBE_A))
+        parser.accept(privilegedSection(1))
         parser.finish()
     }
 }
