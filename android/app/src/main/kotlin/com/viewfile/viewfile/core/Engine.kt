@@ -134,6 +134,41 @@ object Engine {
 
     private fun desktopEpoch() = desktopEpochPrefix + publishedGeneration.toString(16).padStart(16, '0')
 
+    /**
+     * 界面上的文件操作（重命名 / 移动 / 删除）改完库之后调用：把这次真正改到的行作为
+     * 增量塞进内存索引，和同步走同一条路（scanExec 上串行，失败就置脏等折叠）。
+     *
+     * 调用方只负责把「改到了哪些行」整理成 [IndexDelta]（见 `FileOpsDelta`）；
+     * 这里只保证不留下半套数据：吃不下就 `markStale()` + 延迟折叠。
+     */
+    internal fun applyFileOpsDelta(delta: IndexDelta, what: String) {
+        if (delta.isEmpty()) return
+        scanExec.execute {
+            val applied = runCatching { index.applyDelta(delta) }
+                .onFailure { Log.w("ViewFile/Ops", "$what: incremental index apply failed", it) }
+                .getOrDefault(false)
+            if (!applied) {
+                index.markStale()
+                scheduleDeferredFold()
+                Log.i("ViewFile/Ops", "$what: delta refused (${delta.changeCount()} changes), folded later")
+                return@execute
+            }
+            indexRevision.incrementAndGet()
+            synchronized(sessionLock) { sessionLock.notifyAll() }
+            // 逐行变化交给桌面端的是数据库触发器那一路（DesktopDbCapture）：
+            // 这里只把这次提交的行 drain 出去，绝不再 publish 基线（那会让桌面端整份重拉）。
+            publishDesktopCommit()
+            Log.i("ViewFile/Ops", "$what: applied ${delta.changeCount()} changes incrementally")
+        }
+    }
+
+    /** 增量表达不了的界面操作：置脏，等下一次真正要读的时候折叠。 */
+    internal fun foldIndexLater(reason: String) {
+        index.markStale()
+        scheduleDeferredFold()
+        Log.i("ViewFile/Ops", "index stale: $reason")
+    }
+
     internal fun withDesktopIndexFrame(
         epoch: String?, revision: Long?, waitMs: Long, send: (DesktopIndexFrame) -> Unit,
     ) {

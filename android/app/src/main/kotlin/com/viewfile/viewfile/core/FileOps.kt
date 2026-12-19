@@ -333,14 +333,112 @@ object FileOps {
         try {
             val id = rowId(db, old.absolutePath)
             if (id != null) {
+                val parentPath = old.absolutePath.substringBeforeLast('/').ifEmpty { "/" }
                 db.execSQL("UPDATE entry SET name=? WHERE id=?", arrayOf(clean, id.toString()))
+                // 目录改名后旧路径在内存里的目录表还留着，必须摘掉（新路径由增量登记）。
+                if (isDirRow(db, id)) Engine.index.pruneDirMaps(old.absolutePath)
+                applyRowDelta(db, id, parentPath, "重命名")
             }
         } catch (e: android.database.sqlite.SQLiteException) {
             // The filesystem rename has completed. Caller hints reconcile this parent.
+            Engine.foldIndexLater("重命名: 库更新失败 ${e.message}")
             Log.w(TAG, "index update after rename failed", e)
         }
         Log.i(TAG, "renamed ${old.absolutePath} -> ${target.absolutePath}")
         return null
+    }
+
+    private fun isDirRow(db: SQLiteDatabase, id: Long): Boolean =
+        db.rawQuery("SELECT type FROM entry WHERE id=?", arrayOf(id.toString())).use {
+            it.moveToFirst() && it.getInt(0) == 1
+        }
+
+    /**
+     * 改名 / 移动之后把这一行（目录还包括整棵子树）作为增量交给内存索引。
+     * 子树超过阈值、目录行没有新路径之类表达不了的情况，一律回退到「置脏等折叠」。
+     */
+    private fun applyRowDelta(db: SQLiteDatabase, entryId: Long, rowParentPath: String, what: String) {
+        val limit = FileOpsDelta.subtreeLimit(Engine.index.size())
+        val rows = subtreeRowsForDelta(db, entryId, rowParentPath, limit)
+        if (rows == null) {
+            Engine.foldIndexLater("$what: 子树超过增量上限 $limit")
+            return
+        }
+        when (val plan = FileOpsDelta.replace(rows, Engine.index.size(), what)) {
+            is FileOpsDelta.Plan.Apply -> Engine.applyFileOpsDelta(plan.delta, what)
+            is FileOpsDelta.Plan.Fallback -> Engine.foldIndexLater("$what: ${plan.reason}")
+        }
+    }
+
+    private class DeltaNode(
+        val id: Long,
+        val parentId: Long,
+        val name: String,
+        val dir: Boolean,
+        val size: Long,
+        val mtime: Long,
+    )
+
+    /**
+     * 这一行和它整棵子树在**变更之后**的样子，父行在前、子行在后。
+     * 超过 [limit] 行就返回 null（先做一次带 LIMIT 的规模检查，不会把大树整个读出来）。
+     */
+    private fun subtreeRowsForDelta(
+        db: SQLiteDatabase,
+        rootId: Long,
+        rootParentPath: String,
+        limit: Int,
+    ): List<FileOpsDelta.RowInfo>? {
+        val subTree = "WITH RECURSIVE sub(id) AS (SELECT id FROM entry WHERE id=? " +
+            "UNION ALL SELECT e.id FROM entry e JOIN sub s ON e.parent_id=s.id) "
+        val tooBig = db.rawQuery(subTree + "SELECT id FROM sub LIMIT ?",
+            arrayOf(rootId.toString(), (limit + 1).toString())).use { it.count > limit }
+        if (tooBig) return null
+
+        val nodes = ArrayList<DeltaNode>()
+        db.rawQuery(
+            "WITH RECURSIVE sub(id,parent_id,name,type,size,mtime,depth) AS (" +
+                "SELECT id,parent_id,name,type,size,mtime,0 FROM entry WHERE id=? " +
+                "UNION ALL SELECT e.id,e.parent_id,e.name,e.type,e.size,e.mtime,s.depth+1 " +
+                "FROM entry e JOIN sub s ON e.parent_id=s.id) " +
+                "SELECT id,parent_id,name,type,size,mtime FROM sub ORDER BY depth, id",
+            arrayOf(rootId.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                nodes.add(DeltaNode(
+                    c.getLong(0), c.getLong(1), c.getString(2), c.getInt(3) == 1,
+                    c.getLong(4), c.getLong(5)
+                ))
+            }
+        }
+        if (nodes.size > limit) return null
+        if (nodes.isEmpty() || nodes.first().id != rootId) return null
+
+        // 路径按父链重建：走到子树外面就接到调用方给的那一级目录上。
+        val byId = HashMap<Long, DeltaNode>(nodes.size * 2)
+        for (node in nodes) byId[node.id] = node
+        val paths = HashMap<Long, String>(nodes.size * 2)
+        fun pathOf(node: DeltaNode): String {
+            paths[node.id]?.let { return it }
+            val parent = byId[node.parentId]
+            val base = if (parent != null) pathOf(parent) else rootParentPath
+            val path = if (base.endsWith("/")) base + node.name else "$base/${node.name}"
+            paths[node.id] = path
+            return path
+        }
+        val out = ArrayList<FileOpsDelta.RowInfo>(nodes.size)
+        for (node in nodes) {
+            out.add(FileOpsDelta.RowInfo(
+                entryId = node.id,
+                parentId = node.parentId,
+                name = node.name,
+                isDir = node.dir,
+                size = node.size,
+                mtime = node.mtime,
+                path = if (node.dir) pathOf(node) else null,
+            ))
+        }
+        return out
     }
 
     private fun existsNoFollow(file: File): Boolean =
@@ -417,6 +515,7 @@ object FileOps {
         var deleted = 0
         val failed = mutableListOf<String>()
         val batch = DeleteBatch()
+        val gone = ArrayList<FileOpsDelta.Gone>(paths.size)
         for (p in paths) {
             // 上级目录已经在这一批里删掉的后代不必再碰，否则会被当成删除失败。
             if (batch.alreadyGone(p)) {
@@ -424,9 +523,23 @@ object FileOps {
                 continue
             }
             val wasDirectory = Engine.index.containsDir(p) || File(p).isDirectory
+            // 行 id 必须在删库之前取：删完就查不到了。
+            val id = rowId(db, p) ?: -1L
             val ok = deleteOne(db, p)
             batch.record(p, ok && wasDirectory)
-            if (ok) deleted++ else failed.add(p)
+            if (ok) {
+                deleted++
+                gone.add(FileOpsDelta.Gone(id, wasDirectory, p))
+            } else {
+                failed.add(p)
+            }
+        }
+        // 这批路径里一个行都解析不出来（目录没进索引之类）就不必动索引，也不必折叠。
+        if (gone.any { it.entryId > 0L }) {
+            when (val plan = FileOpsDelta.delete(gone)) {
+                is FileOpsDelta.Plan.Apply -> Engine.applyFileOpsDelta(plan.delta, "删除")
+                is FileOpsDelta.Plan.Fallback -> Engine.foldIndexLater("删除: ${plan.reason}")
+            }
         }
         Log.i(TAG, "delete: ok=$deleted failed=${failed.size}")
         return deleted to failed
@@ -632,15 +745,23 @@ object FileOps {
 
     /** 移动后更新索引行（源→目标，含子树 parent 链） */
     private fun moveRows(db: SQLiteDatabase, oldPath: String, newPath: String) {
-        val id = rowId(db, oldPath) ?: return
+        val id = rowId(db, oldPath) ?: run {
+            Engine.foldIndexLater("移动: 找不到源行 $oldPath")
+            return
+        }
         val newName = newPath.substringAfterLast('/')
         val newParentPath = newPath.substringBeforeLast('/').ifEmpty { "/" }
-        val newPid = rowId(db, newParentPath) ?: return
+        val newPid = rowId(db, newParentPath) ?: run {
+            Engine.foldIndexLater("移动: 找不到目标目录 $newParentPath")
+            return
+        }
         db.execSQL(
             "UPDATE OR IGNORE entry SET parent_id=?, name=? WHERE id=?",
             arrayOf(newPid.toString(), newName, id.toString())
         )
+        // 旧路径在内存目录表里还留着，先摘掉；新路径由增量按库里的实际行登记。
         Engine.index.pruneDirMaps(oldPath)
+        applyRowDelta(db, id, newParentPath, "移动")
     }
 
     // ---------- 工具 ----------

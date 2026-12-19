@@ -714,6 +714,15 @@ class SearchIndex {
             if (parentOfAdded[i] == -1 && changes.added[i].parentId != 0L) return false
         }
 
+        // 同一批里「删掉再追加同一个 id」是合法用法（改名 / 移动就是这么表达的）；
+        // 但没删除就重复追加会让一个 id 在 base 与尾部各活一份，直接判吃不下。
+        val replaced = HashSet<Long>(changes.removed.size * 2)
+        replaced.addAll(changes.removed)
+        for (row in changes.added) {
+            if (row.entryId in replaced) continue
+            if (resolveLive(snap, row.entryId) >= 0) return false
+        }
+
         // 1) 追加尾部行（就地写进容量空隙，旧快照只读前缀）
         val newTail = appendTail(snap, changes, baseN, prevTailN, parentOfAdded)
         val newTailN = newTail.count
@@ -959,9 +968,11 @@ class SearchIndex {
             val isDir = idx < baseN && s.isDir[idx].toInt() == 1 ||
                 idx >= baseN && tail.isDir[idx - baseN].toInt() == 1
             val parent = if (idx < baseN) s.parentId[idx] else tail.parent[idx - baseN]
+            // 单行删除只减「这一行」：整棵子树消失是 removedSubtrees 那一段的事（见下）。
+            // 改名 / 移动就是这样把一行连同子树重新追加一遍的：旧行各自减 1、新行各自加 1，
+            // 祖先的聚合值净变化为 0；如果这里按整棵子树减，聚合值会少掉整棵树。
             if (isDir) {
-                val st = stats[idx] ?: DirStat()
-                bump(parent, direct = -1, countDelta = -(st.recCount + 1), sizeDelta = -st.recSize)
+                bump(parent, direct = -1, countDelta = -1, sizeDelta = 0)
                 stats.remove(idx)
             } else {
                 bump(parent, direct = -1, countDelta = -1, sizeDelta = -sizeOf(idx))
