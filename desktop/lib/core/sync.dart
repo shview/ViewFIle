@@ -7,6 +7,34 @@ import 'dart:math';
 import 'adb.dart';
 import 'index.dart';
 
+/// 控制类命令的请求行（一行 JSON，带令牌与命令名）。
+Map<String, Object?> controlRequestJson(String token, String command) => {
+  'token': token,
+  'command': command,
+};
+
+/// 手机端控制应答的校验：`ok` 为真的才返回，否则抛带原因的 [StateError]。
+Map<String, Object?> decodeControlReply(Object? decoded) {
+  if (decoded is! Map<String, Object?>) {
+    throw const FormatException('手机端的控制应答格式有误。');
+  }
+  if (decoded['ok'] != true) {
+    throw StateError(
+      switch (decoded['error']) {
+        final String value => value,
+        _ => '手机端拒绝了这次操作。',
+      },
+    );
+  }
+  return decoded;
+}
+
+/// 帧头里的 `settings` 字段（手机随每个索引帧下发的只读状态）；没有就是 null。
+Map<String, Object?>? settingsFromHead(Map<String, Object?> head) =>
+    switch (head['settings']) {
+      final Map<Object?, Object?> value => value.cast<String, Object?>(),
+      _ => null,
+    };
 class DesktopUpdate {
   const DesktopUpdate(this.mode, this.index, this.message);
   final String mode;
@@ -23,6 +51,7 @@ class DesktopSync {
   int? _port;
   String? _token;
   int _connection = 0;
+  Map<String, Object?>? _settings;
   int _connectFailures = 0;
   bool _forceFull = false;
   DateTime? _lastRecovery;
@@ -90,6 +119,7 @@ class DesktopSync {
         return DesktopUpdate('detached', _index, '手机连接已切换。');
       }
       _connectFailures = 0;
+      if (response.settings != null) _settings = response.settings;
       switch (response.mode) {
         case 'full':
           _index = response.index!;
@@ -225,6 +255,73 @@ class DesktopSync {
       // The USB connection can disappear before the forwarding rule is removed.
     }
   }
+
+  /// 手机随帧下发的只读状态（深度索引 / 系统分区 / 紧凑数据库 / root / 存储权限 /
+  /// 监听模式 / 条目数 / 特权层级）。没有收到过帧时为 null。
+  Map<String, Object?>? get lastSettings => _settings;
+
+  /// 单独向手机要一次设置快照（`SETTINGS` 命令），拿到就顺带更新 [lastSettings]。
+  Future<Map<String, Object?>> requestSettings() async {
+    final reply = await _control('settings');
+    final settings = switch (reply['settings']) {
+      final Map<Object?, Object?> value => value.cast<String, Object?>(),
+      _ => const <String, Object?>{},
+    };
+    if (settings.isNotEmpty) _settings = settings;
+    return settings;
+  }
+
+  /// 让手机按当前扫描配置重建索引（`REBUILD` 命令）。已经在扫时抛 [StateError]，带原因。
+  Future<void> requestRebuild() async {
+    final reply = await _control('rebuild');
+    if (reply['started'] != true) {
+      throw StateError(
+        switch (reply['reason']) {
+          final String value => value,
+          _ => '手机端正在扫描或重建索引，请稍后再试。',
+        },
+      );
+    }
+  }
+
+  /// 让手机立刻做一次增量对账（`SYNC` 命令）。对账要跑几秒，手机只回「已开始」。
+  Future<void> requestSync() async {
+    final reply = await _control('sync');
+    if (reply['ok'] != true) {
+      throw StateError('手机端拒绝了这次同步。');
+    }
+  }
+
+  /// 控制类命令共用一条连接：发一行 JSON，读一行 JSON，然后关掉。
+  Future<Map<String, Object?>> _control(String command) async {
+    final port = _port;
+    final token = _token;
+    if (port == null || token == null) {
+      throw StateError('手机没有连接。');
+    }
+    final socket = await Socket.connect(
+      InternetAddress.loopbackIPv4,
+      port,
+      timeout: const Duration(seconds: 5),
+    );
+    try {
+      socket.add(utf8.encode('${jsonEncode({'token': token, 'command': command})}\n'));
+      await socket.flush();
+      final line = await socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first
+          .timeout(const Duration(seconds: 15));
+      return decodeControlReply(jsonDecode(line));
+    } on SocketException {
+      throw StateError('无法连接手机上的 ViewFile。请检查 USB 连接。');
+    } on TimeoutException {
+      throw StateError('手机没有回应这次操作。');
+    } finally {
+      socket.destroy();
+    }
+  }
 }
 
 class _Response {
@@ -237,6 +334,7 @@ class _Response {
     this.error,
     this.index,
     this.changes,
+    this.settings,
   );
   final String mode;
   final String epoch;
@@ -246,6 +344,9 @@ class _Response {
   final String? error;
   final DesktopIndex? index;
   final Map<int, DesktopEntry?>? changes;
+
+  /// 帧头里的手机侧状态（`settings`），没有就是 null。
+  final Map<String, Object?>? settings;
 }
 
 // Take identifiers only into the isolate. The full validated tree is transferred
@@ -347,6 +448,7 @@ Future<_Response> _readIndex(
       throw const FormatException('手机索引传输中断或条目数不符。');
     }
 
+    final settings = settingsFromHead(head);
     return _Response(
       mode,
       serverEpoch,
@@ -356,6 +458,7 @@ Future<_Response> _readIndex(
       error as String?,
       full == null ? null : DesktopIndex(serverEpoch, serverRevision, full),
       delta,
+      settings,
     );
   } finally {
     await iterator?.cancel();

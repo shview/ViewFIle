@@ -22,6 +22,7 @@ class SettingsPageState {
     this.rootGranted,
     this.storageGranted,
     this.watcherMode,
+    this.privilegeTier,
     this.adbPrivilege,
   });
 
@@ -43,6 +44,9 @@ class SettingsPageState {
 
   /// 监听模式（fanotify / inotify / …）；`null` 表示未知。
   final String? watcherMode;
+
+  /// 手机端当前的特权层级（root / shizuku / adb-shell / none）。
+  final String? privilegeTier;
 
   /// 「ADB 授权」通道状态（桌面端用 adb 拉起的 shell 守护进程）；null 表示还没探测。
   final String? adbPrivilege;
@@ -173,6 +177,7 @@ class SettingsPage extends StatelessWidget {
                   _valueRow(c, '连接状态', state.health ?? '未知'),
                   _valueRow(c, '索引条目数', state.entries == null ? '未知' : '${state.entries}'),
                   _valueRow(c, '监听模式', state.watcherMode ?? '未知'),
+                  _valueRow(c, '特权层级', _tierLabel(state.privilegeTier)),
                   _valueRow(c, 'ADB 授权', state.adbPrivilege ?? '未探测'),
                   const SizedBox(height: 10),
                   Row(
@@ -199,6 +204,15 @@ class SettingsPage extends StatelessWidget {
     );
   }
 
+  /// 手机端上报的特权层级用中文说法，别把枚举名直接丢给用户。
+  static String _tierLabel(String? tier) => switch (tier) {
+    null => '未知',
+    'root' || 'ROOT' => 'root',
+    'shizuku' || 'SHIZUKU' => 'Shizuku',
+    'adb-shell' || 'ADB_SHELL' => 'ADB 授权（shell 身份）',
+    'none' || 'NONE' => '无（仅共享存储）',
+    _ => tier,
+  };
   static String _yesNo(bool? value) => switch (value) {
     true => '已开启',
     false => '已关闭',

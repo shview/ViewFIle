@@ -430,6 +430,36 @@ object Engine {
 
     /** 当前是否开着深度索引。 */
     val currentDeepData: Boolean get() = activeIndexConfig.deepData ?: false
+    /**
+     * 桌面端 `SETTINGS` 用：在 [desktopSettings] 之上补三样桌面端关心的东西——
+     * 当前特权层级、原生监听是否在跑、内存索引置脏多久。全部只读。
+     */
+    fun desktopSettingsPayload(): Map<String, Any?> {
+        val watching = synchronized(watcherLock) { watcher }?.isRunning() == true
+        return desktopSettings() + mapOf(
+            "tier" to PrivShell.tier().name,
+            "watching" to watching,
+            "indexStaleMs" to index.staleForMs().takeIf { it > 0 },
+        )
+    }
+
+    /**
+     * 桌面端 `REBUILD`：立刻返回「有没有真的开始」。已经在扫描时返回 false，
+     * 由调用方把原因告诉用户，避免排两次扫描。
+     */
+    fun startRebuildForDesktop(): Boolean {
+        if (scanRequested) return false
+        rebuildCurrentAsync { }
+        return true
+    }
+
+    /** 桌面端 `SYNC`：走与「立即同步」同一条增量对账，完成时回是否成功。 */
+    fun syncForDesktop(cb: (Boolean) -> Unit) {
+        val config = activeIndexConfig
+        syncAsync(config.rootEnabled ?: true, config.deepData ?: false) { out ->
+            cb(out["ok"] == true)
+        }
+    }
     fun rebuildCurrentAsync(cb: (Boolean) -> Unit) {
         val config = activeIndexConfig
         val pageSize = runCatching { db.rawQuery("PRAGMA page_size", null).use { c ->

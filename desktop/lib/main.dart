@@ -1100,8 +1100,48 @@ class _DesktopHomeState extends State<_DesktopHome> {
   );
 
   /// 打开设置页。页面本身不碰通道，这里只负责组装状态与回调。
+  /// 手机随帧下发的只读状态（`SettingsPageState` 的字段来源）。
+  Map<String, Object?>? get _phoneSettings => _sync.lastSettings;
+
+  bool? _phoneBool(String key) => switch (_phoneSettings?[key]) {
+    final bool value => value,
+    _ => null,
+  };
+
+  String? _phoneString(String key) => switch (_phoneSettings?[key]) {
+    final String value => value,
+    _ => null,
+  };
+
+  /// 桌面端「重建索引」：只回「有没有开始」，完成与否由后续帧与状态栏体现。
+  Future<void> _rebuildPhoneIndex() async {
+    try {
+      await _sync.requestRebuild();
+      if (!mounted || _closing) return;
+      setState(() {
+        _health = '正在重建索引…';
+        _detail = null;
+      });
+    } catch (error) {
+      if (!mounted || _closing) return;
+      setState(() {
+        _health = '重建索引失败';
+        _detail = _brief(error);
+      });
+    }
+  }
   Future<void> _openSettings() async {
     if (_closing) return;
+    // 打开设置页前向手机要一次完整快照：`SETTINGS` 走单独一条连接，不影响取帧；
+    // 它比帧头多带 `tier`，所以每次打开都取一次（一次往返，通常十几毫秒）。
+    if (_online && _sync.device != null) {
+      try {
+        await _sync.requestSettings();
+      } catch (error) {
+        DesktopLog.warn('settings request failed: ${_brief(error)}');
+      }
+      if (!mounted || _closing) return;
+    }
     await showDialog<void>(
       context: context,
       barrierColor: const Color(0x66000000),
@@ -1113,7 +1153,14 @@ class _DesktopHomeState extends State<_DesktopHome> {
             logPath: DesktopLog.defaultPath(),
             phoneConnected: _online,
             health: _health,
-            entries: _activeIndex?.length,
+            entries: _activeIndex?.length ?? (_phoneSettings?['entries'] as int?),
+            deepIndex: _phoneBool('deep'),
+            systemPartitions: _phoneBool('system'),
+            compactDatabase: _phoneBool('compact'),
+            rootGranted: _phoneBool('root'),
+            storageGranted: _phoneBool('storage'),
+            watcherMode: _phoneString('watch'),
+            privilegeTier: _phoneString('tier'),
             adbPrivilege: _adbPrivilege?.label,
           ),
           onAppearance: (mode) => unawaited(widget.onAppearance(mode)),
@@ -1122,7 +1169,14 @@ class _DesktopHomeState extends State<_DesktopHome> {
             if (mounted) setState(() => _logToFile = value);
           },
           onOpenLogDirectory: openLogDirectory,
-          onSyncNow: () => unawaited(_cycle(forceDiscovery: true)),
+          onSyncNow: () {
+            Navigator.of(context).maybePop();
+            unawaited(_cycle(forceDiscovery: true));
+          },
+          onRebuildIndex: () {
+            Navigator.of(context).maybePop();
+            unawaited(_rebuildPhoneIndex());
+          },
         ),
       ),
     );

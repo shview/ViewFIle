@@ -97,15 +97,33 @@ internal object DesktopCompanion {
             val token = request.opt("token") as? String ?: return
             if (!claim(token)) return
             authenticated = true
-            val epoch = request.opt("epoch") as? String
-            val revision = when (val value = request.opt("revision")) {
-                is Long -> value
-                is Int -> value.toLong()
-                else -> null
-            }
-            val waitMs = (request.opt("waitMs") as? Number)?.toLong() ?: 0L
-            Engine.withDesktopIndexFrame(epoch, revision, waitMs) { frame ->
-                DesktopIndexWire.write(socket.outputStream, frame)
+            val rawCommand = request.opt("command")
+            when (resolveDesktopCommand(request.has("command"), rawCommand as? String)) {
+                DesktopCommand.FRAME -> {
+                    val epoch = request.opt("epoch") as? String
+                    val revision = when (val value = request.opt("revision")) {
+                        is Long -> value
+                        is Int -> value.toLong()
+                        else -> null
+                    }
+                    val waitMs = (request.opt("waitMs") as? Number)?.toLong() ?: 0L
+                    Engine.withDesktopIndexFrame(epoch, revision, waitMs) { frame ->
+                        DesktopIndexWire.write(socket.outputStream, frame)
+                    }
+                }
+                DesktopCommand.SETTINGS -> control(socket, settingsReply(Engine.desktopSettingsPayload()))
+                DesktopCommand.REBUILD -> {
+                    // 重建是异步启动：这里只回「有没有真的开始」，完成与否由下一次取帧/诊断看到。
+                    val started = Engine.startRebuildForDesktop()
+                    control(socket, rebuildReply(started,
+                        if (started) null else "手机端正在扫描或重建索引，请稍后再试。"))
+                }
+                DesktopCommand.SYNC -> {
+                    // 增量对账要跑几秒，worker 只有一条线程，不能在这儿等；回「已开始」。
+                    Engine.syncForDesktop { }
+                    control(socket, "{\"ok\":true,\"started\":true}")
+                }
+                null -> control(socket, errorReply("unknown command"))
             }
         } catch (_: java.io.IOException) {
             // A client can close a connection while the response is in flight.
@@ -118,6 +136,11 @@ internal object DesktopCompanion {
         }
     }
 
+    /** 控制类命令的应答：一行 JSON，不走索引帧那套 gzip 流。 */
+    private fun control(socket: LocalSocket, body: String) {
+        socket.outputStream.write((body + "\n").toByteArray(Charsets.UTF_8))
+        socket.outputStream.flush()
+    }
     private fun readRequest(input: InputStream): JSONObject? {
         val buffer = ByteArrayOutputStream(256)
         val source = input.buffered()
