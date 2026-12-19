@@ -1,3 +1,4 @@
+import 'diagnostic_log.dart';
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
@@ -207,6 +208,10 @@ class DesktopIndex {
       final names = <String>{};
       for (final row in childrenOf(pending[i])) {
         if (!names.add(row.name)) {
+          DesktopLog.error(
+            'index import: duplicate name',
+            'parent=${pending[i]} name=${row.name} id=${row.id}',
+          );
           throw const FormatException('索引包含重名路径。');
         }
         seen++;
@@ -214,6 +219,10 @@ class DesktopIndex {
       }
     }
     if (seen != _rows.length) {
+      DesktopLog.error(
+        'index import: rows unreachable',
+        'seen=$seen rows=${_rows.length}',
+      );
       throw const FormatException('索引中存在父级缺失或循环。');
     }
   }

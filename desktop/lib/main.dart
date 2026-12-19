@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'core/desktop_control.dart';
+import 'core/diagnostic_log.dart';
 import 'core/viewfile_core.dart';
 import 'core/window_chrome.dart';
 import 'ui/design.dart';
@@ -17,8 +18,10 @@ import 'ui/quick_actions.dart';
 import 'ui/snapshot_workspace.dart';
 import 'ui/space_workspace.dart';
 
-void main(List<String> arguments) =>
-    runApp(ViewFileApp(controlEnabled: arguments.contains('--mcp')));
+void main(List<String> arguments) {
+  DesktopLog.initFromEnvironment();
+  runApp(ViewFileApp(controlEnabled: arguments.contains('--mcp')));
+}
 
 class ViewFileApp extends StatefulWidget {
   const ViewFileApp({
