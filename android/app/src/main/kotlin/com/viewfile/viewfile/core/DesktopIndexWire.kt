@@ -11,6 +11,8 @@ internal data class DesktopIndexFrame(
     val base: Long = 0,
     val entries: Int = 0,
     val rows: SearchIndex.SoA? = null,
+    /** 带增量的快照：full 帧按虚拟下标逐行读，跳过墓碑，`entries` 就是活条目数。 */
+    val snap: SearchIndex.Snapshot? = null,
     val changes: List<DesktopRowChange>? = null,
     val error: String? = null,
 )
@@ -47,7 +49,13 @@ internal object DesktopIndexWire {
             ascii("}\n")
             val rows = frame.rows
             when (frame.mode) {
-                "full" -> if (rows != null) for (i in 0 until rows.n) row(rows, i)
+                "full" -> if (frame.snap != null) {
+                    val snap = frame.snap
+                    for (i in 0 until snap.rowCount) {
+                        if (!IndexRows.isAlive(snap, i)) continue
+                        row(snap, i)
+                    }
+                } else if (rows != null) for (i in 0 until rows.n) row(rows, i)
                 "delta" -> for (change in checkNotNull(frame.changes)) {
                     output.write('['.code)
                     integer(change.id)
@@ -73,6 +81,18 @@ internal object DesktopIndexWire {
             val ref = rows.nameRef[i]
             quoted(rows.namePool, rows.nameOff[ref], rows.nameOff[ref + 1])
             metadata(rows.isDir[i].toInt() == 1, rows.size[i], rows.mtime[i])
+            ascii("]\n")
+        }
+
+        /** 带增量时的行：按虚拟下标读穿透，墓碑行由调用方跳过。 */
+        private fun row(snap: SearchIndex.Snapshot, i: Int) {
+            output.write('['.code)
+            integer(IndexRows.entryId(snap, i))
+            output.write(','.code)
+            integer(IndexRows.parentEntryId(snap, i))
+            output.write(','.code)
+            quoted(IndexRows.namePool(snap, i), IndexRows.nameStart(snap, i), IndexRows.nameEnd(snap, i))
+            metadata(IndexRows.isDir(snap, i), IndexRows.size(snap, i), IndexRows.mtime(snap, i))
             ascii("]\n")
         }
 

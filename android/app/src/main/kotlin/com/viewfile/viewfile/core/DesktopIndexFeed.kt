@@ -1,6 +1,7 @@
 package com.viewfile.viewfile.core
 
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 
 internal data class DesktopIndexRow(
     val parentId: Long,
@@ -21,7 +22,7 @@ internal class DesktopIndexFeed(
     private data class Commit(val base: Long, val revision: Long, val changes: List<DesktopRowChange>)
     private data class Baseline(
         val revision: Long,
-        val rows: SearchIndex.SoA?,
+        val snap: SearchIndex.Snapshot?,
         val usableScope: Boolean,
         val hasScanConfig: Boolean,
     )
@@ -40,15 +41,27 @@ internal class DesktopIndexFeed(
         usableScope: Boolean,
         hasScanConfig: Boolean,
         captureAvailable: Boolean,
+    ) = publish(
+        generationEpoch,
+        rows?.let { SearchIndex.Snapshot(it, ConcurrentHashMap(), emptyMap(), emptyMap()) },
+        usableScope, hasScanConfig, captureAvailable,
+    )
+
+    fun publish(
+        generationEpoch: String,
+        snapshot: SearchIndex.Snapshot?,
+        usableScope: Boolean,
+        hasScanConfig: Boolean,
+        captureAvailable: Boolean,
     ) {
-        val count = rows?.n ?: 0
+        val count = snapshot?.liveCount ?: 0
         if (epoch != generationEpoch || needsRebase || !captureAvailable || count != entries) {
             clearHistory()
             currentRevision = nextRevision()
         }
         epoch = generationEpoch
         entries = count
-        baseline = Baseline(currentRevision, rows, usableScope, hasScanConfig)
+        baseline = Baseline(currentRevision, snapshot, usableScope, hasScanConfig)
         needsRebase = false
     }
 
@@ -80,7 +93,7 @@ internal class DesktopIndexFeed(
         if (!published.usableScope) {
             return DesktopIndexFrame("error", epoch, currentRevision, error = "Index scope requires rebuilding")
         }
-        val fullCount = published.rows?.n ?: 0
+        val fullCount = published.snap?.liveCount ?: 0
         if (fullCount == 0 && !published.hasScanConfig) {
             return DesktopIndexFrame("waiting", epoch, currentRevision)
         }
@@ -100,7 +113,8 @@ internal class DesktopIndexFeed(
         if (sameEpoch && requestRevision!! >= published.revision) {
             return DesktopIndexFrame("waiting", epoch, currentRevision)
         }
-        return DesktopIndexFrame("full", epoch, published.revision, entries = fullCount, rows = published.rows)
+        return DesktopIndexFrame("full", epoch, published.revision, entries = fullCount,
+            rows = published.snap?.soa, snap = published.snap)
     }
 
     fun hasCurrentCommitBaseline(): Boolean = baseline != null && !needsRebase

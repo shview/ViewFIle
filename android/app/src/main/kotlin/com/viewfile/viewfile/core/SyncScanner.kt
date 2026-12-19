@@ -31,8 +31,10 @@ internal class SyncScanner(
     private val capture: () -> DirectoryProbeStamp,
     private val stillCurrent: (DirectoryProbeStamp, String) -> Boolean,
     private val shouldStop: () -> Boolean,
-    private val onChanged: (directoryChanged: Boolean) -> Unit,
+    private val onChanged: (directoryChanged: Boolean, needsFold: Boolean) -> Unit,
     private val scope: IndexScope = IndexScope.DEFAULT,
+    /** 把这次事务的变更喂给内存索引；返回 false 表示增量表达不了，需要折叠。 */
+    private val onIndexDelta: (IndexDelta) -> Boolean = { false },
 ) {
     private data class Applied(val complete: Boolean, val newDirs: Set<String>)
     private data class Existing(val id: Long, val dir: Boolean, val size: Long, val mtime: Long)
@@ -42,6 +44,9 @@ internal class SyncScanner(
     private var removed = 0
     private var updated = 0
     private var dirs = 0
+
+    /** 增量跟不上（超阈值、父行定位不到）时置位，由 [onChanged] 上报给引擎去折叠。 */
+    private var needsFold = false
 
     private fun result(completed: Boolean, deferred: Int = 0) =
         DirectorySyncResult(added, removed, updated, dirs, completed,
@@ -290,6 +295,7 @@ internal class SyncScanner(
             if (!stillCurrent(stamp, root)) return@submit false
             val known = index.dirId(root)
             if ((known != null) == present) return@submit true
+            val delta = IndexDelta()
             if (known != null) {
                 db.beginTransactionNonExclusive()
                 val deleted: Int
@@ -302,6 +308,7 @@ internal class SyncScanner(
                     db.endTransaction()
                 }
                 index.pruneDirMaps(root)
+                delta.removedSubtrees.add(known)
                 removed += deleted
                 dirs += deletedDirectories
             } else {
@@ -317,12 +324,15 @@ internal class SyncScanner(
                 try {
                     db.compileStatement("INSERT INTO entry(parent_id,name,type) VALUES(?,?,1)").use { insert ->
                         for (directory in missing) {
+                            val name = directory.substringAfterLast('/')
                             insert.bindLong(1, parent)
-                            insert.bindString(2, directory.substringAfterLast('/'))
-                            parent = insert.executeInsert()
-                            check(parent > 0)
-                            storeWatermark(parent, 0)
-                            inserted[directory] = parent
+                            insert.bindString(2, name)
+                            val id = insert.executeInsert()
+                            check(id > 0)
+                            storeWatermark(id, 0)
+                            delta.add(id, parent, name, isDir = true, size = 0, mtime = 0, path = directory)
+                            parent = id
+                            inserted[directory] = id
                         }
                     }
                     db.setTransactionSuccessful()
@@ -333,7 +343,9 @@ internal class SyncScanner(
                 added += inserted.size
                 dirs += inserted.size
             }
-            onChanged(true)
+            if (!onIndexDelta(delta)) needsFold = true
+            onChanged(true, needsFold)
+            needsFold = false
             true
         }.get()
     }
@@ -368,7 +380,10 @@ internal class SyncScanner(
                     if (!applyDirectory(listing, protected, newDirs, guardLargeDeletion)) valid = false
                 }
             } finally {
-                if (added + removed + updated != previous) onChanged(dirs != previousDirs)
+                val changed = added + removed + updated != previous
+                val fold = needsFold
+                needsFold = false
+                if (changed || fold) onChanged(dirs != previousDirs, fold)
             }
             Applied(valid, newDirs)
         }.get()
@@ -384,6 +399,7 @@ internal class SyncScanner(
         val known = HashMap<String, Existing>()
         val marks = LinkedHashMap<String, SearchIndex.Directory>()
         val removedPaths = ArrayList<String>()
+        val delta = IndexDelta()
         var addDelta = 0
         var removeDelta = 0
         var updateDelta = 0
@@ -418,9 +434,11 @@ internal class SyncScanner(
                                 dirDelta += countDirectories(previous.id)
                                 removeDelta += Db.deleteSubtree(db, previous.id)
                                 removedPaths.add(path)
+                                delta.removedSubtrees.add(previous.id)
                             } else {
                                 db.execSQL("DELETE FROM entry WHERE id=?", arrayOf(previous.id))
                                 removeDelta++
+                                delta.removed.add(previous.id)
                             }
                         }
                         if (previous == null || previous.dir != child.dir) {
@@ -432,6 +450,8 @@ internal class SyncScanner(
                             val id = insert.executeInsert()
                             check(id > 0)
                             addDelta++
+                            delta.add(id, parentId, child.name, child.dir,
+                                if (child.dir) 0 else child.size, child.mtime, if (child.dir) path else null)
                             if (child.dir) {
                                 storeWatermark(id, 0)
                                 marks[path] = SearchIndex.Directory(id, 0)
@@ -443,6 +463,7 @@ internal class SyncScanner(
                             update.bindLong(3, previous.id)
                             update.executeUpdateDelete()
                             updateDelta++
+                            delta.update(previous.id, child.size, child.mtime)
                         }
                     }
                 }
@@ -453,9 +474,11 @@ internal class SyncScanner(
                     dirDelta += countDirectories(old.id)
                     removeDelta += Db.deleteSubtree(db, old.id)
                     removedPaths.add(listing.path + "/" + name)
+                    delta.removedSubtrees.add(old.id)
                 } else {
                     db.execSQL("DELETE FROM entry WHERE id=?", arrayOf(old.id))
                     removeDelta++
+                    delta.removed.add(old.id)
                 }
             }
             if (listing.mtime != index.dirMtime(listing.path)) {
@@ -464,7 +487,10 @@ internal class SyncScanner(
                     update.bindLong(1, listing.mtime)
                     update.bindLong(2, parentId)
                     update.bindLong(3, listing.mtime)
-                    update.executeUpdateDelete()
+                    val changed = update.executeUpdateDelete()
+                    // 目录行只动 mtime（size 恒为 0），覆盖记录照数据库的实际改动来。
+                    if (changed > 0) delta.update(parentId, 0, listing.mtime)
+                    changed
                 }
             }
             db.setTransactionSuccessful()
@@ -474,6 +500,7 @@ internal class SyncScanner(
         index.pruneDirMapsAll(removedPaths)
         for ((path, info) in marks) index.markDir(path, info.id, info.reconciledMtime)
         index.markDir(listing.path, parentId, listing.mtime)
+        if (!delta.isEmpty() && !onIndexDelta(delta)) needsFold = true
         newlyFound.addAll(marks.keys)
         added += addDelta
         removed += removeDelta

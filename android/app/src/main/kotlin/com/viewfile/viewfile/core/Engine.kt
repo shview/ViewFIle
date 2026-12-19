@@ -90,17 +90,46 @@ object Engine {
             publishedScopeUsable = activeIndexConfig.usableScope
             publishedHasScanConfig = activeIndexConfig.fingerprint != null
             revision = indexRevision.incrementAndGet()
-            desktopFeed?.publish(desktopEpoch(), prepared.soa, publishedScopeUsable,
+            desktopFeed?.publish(desktopEpoch(), prepared, publishedScopeUsable,
                 publishedHasScanConfig, captureAvailable)
             sessionLock.notifyAll()
         }
+        notifyPublished(entries, revision, reason)
+        return entries
+    }
+
+    private fun notifyPublished(entries: Int, revision: Long, reason: String) {
         val event = mapOf("type" to "indexPublished", "revision" to revision,
             "entries" to entries, "reason" to reason)
         Log.i("ViewFile/Scan", "index published revision=$revision entries=$entries reason=$reason")
         for (listener in publicationListeners) {
             runCatching { listener(event) }.onFailure { Log.w("ViewFile/Scan", "index listener failed", it) }
         }
-        return entries
+    }
+
+    /**
+     * 同步事务提交后把变更直接塞进内存索引（scanExec 上执行）。成功时索引就是最新的，
+     * 不需要再整份重建；失败（超阈值、定位不到父行、增量表达不了）才置脏，
+     * 等消费者真正要读的时候折叠一次。返回 false 表示这次没吃下，调用方据此置脏。
+     */
+    private fun applyIndexDelta(delta: IndexDelta): Boolean {
+        val applied = runCatching { index.applyDelta(delta) }
+            .onFailure { Log.w("ViewFile/Scan", "incremental index apply failed", it) }
+            .getOrDefault(false)
+        if (!applied) {
+            index.markStale()
+            scheduleDeferredFold()
+            return false
+        }
+        val revision = indexRevision.incrementAndGet()
+        synchronized(sessionLock) { sessionLock.notifyAll() }
+        // 这里不能再 publish 一次基线：桌面端拿到新基线就会要求整份 full 帧（44 万行，
+        // 好几秒），增量更新本该是毫秒级的。基线里的 Snapshot 是 append-only 的同一个对象，
+        // 之后真要 full 帧时读到的仍是最新行；逐行的变化由 publishDesktopCommit 的
+        // feed.committed 交给桌面端（见 SyncScanner 的 onChanged）。
+        // 也不在这里发 indexPublished：增量是按目录一批批来的，逐批发事件会把界面刷成风暴，
+        // 整个同步结束时统一发一次（见 syncAsyncInternal 的 whenComplete）。
+        return true
     }
 
     private fun desktopEpoch() = desktopEpochPrefix + publishedGeneration.toString(16).padStart(16, '0')
@@ -108,6 +137,9 @@ object Engine {
     internal fun withDesktopIndexFrame(
         epoch: String?, revision: Long?, waitMs: Long, send: (DesktopIndexFrame) -> Unit,
     ) {
+        // 桌面要的是完整帧：索引脏就先折叠，再取帧（不超过客户端给的等待预算）。
+        noteIndexRead()
+        ensureFreshForRead(waitMs.coerceIn(0L, 1500L) + 1000L)
         val deadline = SystemClock.elapsedRealtime() + waitMs.coerceIn(0L, 1500L)
         val (frame, refreshBaseline) = synchronized(sessionLock) {
             fun current() = desktopFeed?.frame(epoch, revision) ?: DesktopIndexFrame("waiting", "", 0)
@@ -493,7 +525,9 @@ object Engine {
 
     fun searchAsync(query: String, limit: Int, scopes: List<String>?, cb: (List<SearchIndex.Hit>) -> Unit) {
         searchExec.execute {
+            noteIndexRead()
             val t0 = System.nanoTime()
+            ensureFreshForRead()
             val res = index.query(query, limit, scopes)
             val ms = (System.nanoTime() - t0) / 1_000_000.0
             val scopeText = if (scopes.isNullOrEmpty()) "ALL" else scopes.joinToString(";")
@@ -550,7 +584,9 @@ object Engine {
         cb: (id: Int, total: Int, ms: Double) -> Unit
     ) {
         searchExec.execute {
+            noteIndexRead()
             val t0 = System.nanoTime()
+            ensureFreshForRead()
             if (forExport && synchronized(sessionLock) { exportSession != null }) {
                 cb(-1, 0, 0.0)
                 return@execute
@@ -581,6 +617,7 @@ object Engine {
 
     fun searchPageAsync(id: Int, offset: Int, count: Int, cb: (List<SearchIndex.Hit>) -> Unit) {
         searchExec.execute {
+            noteIndexRead()
             val t0 = System.nanoTime()
             val result = synchronized(sessionLock) {
                 val exported = exportSession
@@ -599,12 +636,16 @@ object Engine {
     /** 全量路径（供“全选”）；失效会话返回 null。 */
     fun searchPathsAsync(id: Int, cb: (List<String>?) -> Unit) {
         searchExec.execute {
+            noteIndexRead()
             val result = synchronized(sessionLock) { sessions[id] }
             cb(result?.let(index::pathsOf))
         }
     }
 
     fun listDirAsync(path: String, cb: (Map<String, Any?>) -> Unit) {
+        // 列目录要读目录统计：算「有人在浏览」，脏了就按延迟折叠一次，别让统计长期对不上磁盘。
+        noteIndexRead()
+        if (index.isStale()) scheduleDeferredFold()
         browseExec.execute { cb(Fs.listDir(path)) }
     }
 
@@ -704,12 +745,16 @@ object Engine {
                         stamp.operation == operationSequence.get() && hintIsCurrent(stamp.hint, path)
                 },
                 shouldStop = { scanRequested || db !== connection || activeGeneration.get() != generation },
-                onChanged = { directories ->
+                onChanged = { directories, needsFold ->
                     publishDesktopCommit()
-                    scheduleSyncReload()
+                    if (needsFold) {
+                        index.markStale()
+                        scheduleDeferredFold()
+                    }
                     if (directories) requestWatcherRefresh()
                 },
                 scope = policy,
+                onIndexDelta = ::applyIndexDelta,
             )
         }
 
@@ -768,6 +813,10 @@ object Engine {
                 val deferred = rootResults.values.sumOf { it.deferred }
                 Log.i("ViewFile/Sync", "reconcile complete=$complete elapsed=$elapsed ms " +
                     "+$added -$removed ~$updated dirs=$directories deferred=$deferred sharedYielded=$sharedYielded")
+                if (added + removed + updated > 0) {
+                    // 增量已经把这些变化塞进内存索引；整个同步发一次出版事件给界面。
+                    notifyPublished(index.size(), indexRevision.get(), "sync")
+                }
                 // 只有真正走完的特权区全量发现才算“刚做过”（手动同步也算）；失败的会在下一次事件到来时立刻重来。
                 if (dirtyDirectories == null && privileged && complete && (config.rootEnabled ?: rootIndex)) {
                     synchronized(watcherLock) {
@@ -1052,7 +1101,7 @@ object Engine {
             if (indexRevision.get() > 0 && !reloadRequired) {
                 synchronized(sessionLock) {
                     if (desktopFeed === feed) {
-                        feed?.publish(desktopEpoch(), index.publishedRows(), publishedScopeUsable,
+                        feed?.publish(desktopEpoch(), index.publishedSnapshot(), publishedScopeUsable,
                             publishedHasScanConfig, capture)
                         sessionLock.notifyAll()
                     }
@@ -1315,15 +1364,23 @@ object Engine {
         }
     }
 
-    // The first committed batch sets a deadline. Later batches do not postpone it.
+    // 折叠用的调度器：懒重建只在「真的有人读」时才把脏索引整份重建。
     private val syncReloadScheduler =
         Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "vf-sync-reload") }
-    private var reloadPending = false
-    private var reloadRequired = false
-    private var desktopBaselineRequested = false
+    private var foldTask: ScheduledFuture<*>? = null
+    @Volatile private var desktopBaselineRequested = false
     @Volatile private var lastSyncReloadMs = 0L
+    /** 最近一次读索引的时刻（搜索/分页/浏览/桌面取帧），用来判断「现在有没有人在读」。 */
+    @Volatile private var lastIndexReadAt = 0L
     private var watcherRefreshTask: ScheduledFuture<*>? = null
     private val watcherRefreshThrottle = WatcherRefreshThrottle(WATCHER_REFRESH_MIN_INTERVAL_MS)
+
+    /** 索引是否落后于数据库；唯一权威是 [SearchIndex.stale]，这里只是沿用旧名字。 */
+    private var reloadRequired: Boolean
+        get() = index.isStale()
+        set(value) {
+            if (value) index.markStale()
+        }
 
     private fun desktopCanDeferMobileReload(): Boolean =
         desktopWatching && !watcherForegroundState.desiredForeground && desktopCapture != null &&
@@ -1331,28 +1388,82 @@ object Engine {
                 desktopFeed?.hasCurrentCommitBaseline() == true
             }
 
+    private fun noteIndexRead() {
+        lastIndexReadAt = SystemClock.elapsedRealtime()
+    }
+
+    private fun recentIndexRead(): Boolean =
+        SystemClock.elapsedRealtime() - lastIndexReadAt < INDEX_READ_WINDOW_MS
+
+    /** 最近这个时间窗口内有人读过索引，才值得在后台折叠。 */
+    private const val INDEX_READ_WINDOW_MS = 10_000L
+
+    /**
+     * 只置脏，不排重建。真正重建的时机是：
+     * - 搜索/桌面取帧这类「马上要读」的消费者进来时，先折叠再服务（[ensureFreshForRead]）；
+     * - 有人在浏览（`Fs.listDir` 会读目录统计）时，按上一次重建耗时做一次延迟折叠；
+     * - 桌面要求刷新基线（[desktopBaselineRequested]）时立刻折叠。
+     * 没人读就只保留脏标记，省掉整份 SoA 重建（44 万条约 1.3 秒）。
+     */
     private fun scheduleSyncReload(forceDesktopBaseline: Boolean = false) {
-        reloadRequired = true
+        index.markStale()
         if (forceDesktopBaseline) desktopBaselineRequested = true
-        if (reloadPending || exportPinsOlderIndex() || desktopCanDeferMobileReload()) return
-        reloadPending = true
-        // 大索引重建一次要一秒多：按上一次的耗时放宽合并窗口，别在连成一串的提交里反复重建。
-        syncReloadScheduler.schedule({
+        if (desktopBaselineRequested) {
+            scheduleDeferredFold(0)
+            return
+        }
+        if (exportPinsOlderIndex() || desktopCanDeferMobileReload()) return
+        if (recentIndexRead()) scheduleDeferredFold()
+    }
+
+    private fun scheduleDeferredFold(delayMs: Long = syncReloadDelayMs(lastSyncReloadMs)) {
+        synchronized(foldLock) {
+            if (foldTask?.isDone == false) return
+            foldTask = syncReloadScheduler.schedule({
+                scanExec.execute {
+                    if (index.isStale() && !scanRequested && !exportPinsOlderIndex() &&
+                        !desktopCanDeferMobileReload()) {
+                        runCatching { reload("lazy") }
+                            .onSuccess { desktopBaselineRequested = false }
+                            .onFailure { Log.w("ViewFile/Ops", "deferred index reload failed", it) }
+                    }
+                }
+            }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private val foldLock = Any()
+
+    /**
+     * 读之前保证索引是最新的：脏的话先在 scanExec 上折叠一次再继续（允许这次搜索多花一秒多）。
+     * 调用方自己等（不占 scanExec），扫描正在进行时让位给它，避免和换库打架。
+     */
+    private fun ensureFreshForRead(budgetMs: Long = 5000L): Boolean {
+        if (!index.isStale()) return true
+        // 导出会话钉住旧快照时先不折叠：和之前一样，等它关掉再重建，避免同堆里三份 SoA。
+        if (exportPinsOlderIndex()) return true
+        val deadline = SystemClock.elapsedRealtime() + budgetMs
+        while (index.isStale()) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return false
+            val done = java.util.concurrent.CountDownLatch(1)
             scanExec.execute {
-                reloadPending = false
-                // One publication can leave the exported snapshot pinned. While
-                // it is pinned, defer building a third SoA in the same heap.
-                if (reloadRequired && !scanRequested && !exportPinsOlderIndex() &&
-                    !desktopCanDeferMobileReload()) {
-                    runCatching { reload("sync") }
-                        .onSuccess {
-                            reloadRequired = false
-                            desktopBaselineRequested = false
-                        }
-                        .onFailure { Log.w("ViewFile/Ops", "deferred index reload failed", it) }
+                try {
+                    if (index.isStale() && !scanRequested) {
+                        runCatching { reload("lazy-read") }
+                            .onSuccess { desktopBaselineRequested = false }
+                            .onFailure { Log.w("ViewFile/Scan", "lazy index reload failed", it) }
+                    }
+                } finally {
+                    done.countDown()
                 }
             }
-        }, syncReloadDelayMs(lastSyncReloadMs), TimeUnit.MILLISECONDS)
+            if (!done.await(remaining, TimeUnit.MILLISECONDS)) return false
+            if (!index.isStale()) return true
+            // 没折叠成功：多半是扫描优先，稍微等一下再试。
+            Thread.sleep(50)
+        }
+        return true
     }
 
     private fun requestWatcherRefresh() = synchronized(watcherLock) {
