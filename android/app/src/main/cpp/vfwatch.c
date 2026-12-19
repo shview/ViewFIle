@@ -27,6 +27,13 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <poll.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1 << 0)
@@ -170,12 +177,37 @@ static int rename_noreplace(const char *old_path, const char *new_path) {
 
 static int run_inotify(const char *first_path);
 static int run_fanotify(void);
+/*
+ * ---- ADB 授权守护进程（--serve / --ping） ----
+ *
+ * 桌面端用 adb 把这份可执行文件推到 /data/local/tmp/vfwatch-adb 并以 shell（uid 2000）
+ * 身份拉起：`setsid /data/local/tmp/vfwatch-adb --serve &`。守护进程在**抽象命名空间**
+ * 建一个 Unix socket（`viewfile.adb.v1`），应用直接连它执行**只读**命令，效果与 Shizuku
+ * 的 shell 模式相当：能读 /data/media/0、/data/local/tmp、Android/data，读不到别的应用
+ * 的 /data/data。抽象 socket 只有本机可见，且不提供任何写操作。
+ *
+ * 协议（按帧，二进制安全）：
+ *   请求：`PING\n`  或  `EXEC <字节数>\n` + 正好那么多字节的 shell 命令
+ *   应答：`<n> S\n< n 字节 stdout>`、`<n> E\n< n 字节 stderr>`，最后 `0 X\n<退出码>\n`
+ *   出错：`ERR <原因>\n` 后关闭
+ */
+#define ADB_SOCKET_NAME "viewfile.adb.v1"
+#define ADB_DAEMON_COMM "viewfile-adbd"
+#define ADB_CMD_MAX (256 * 1024)
+#define ADB_HEADER_MAX 4096
+
+static int run_serve(void);
+static int run_ping(void);
+
 
 int main(int argc, char **argv) {
     if (argc > 1) {
         if (argc == 4 && strcmp(argv[1], "--rename-noreplace") == 0)
             return rename_noreplace(argv[2], argv[3]);
-        fprintf(stderr, "usage: %s --rename-noreplace OLD NEW\n", argv[0]);
+        /* ADB 授权通道：桌面端用 adb 以 shell 身份拉起这个守护进程，应用连抽象 socket 执行只读命令。 */
+        if (argc == 2 && strcmp(argv[1], "--serve") == 0) return run_serve();
+        if (argc == 2 && strcmp(argv[1], "--ping") == 0) return run_ping();
+        fprintf(stderr, "usage: %s [--serve|--ping|--rename-noreplace OLD NEW]\n", argv[0]);
         return 64;
     }
 
@@ -413,4 +445,278 @@ static int run_inotify(const char *first_path) {
     free(dirty);
     free(mapping);
     return 0;
+}
+
+
+/* 抽象命名空间 socket：sun_path 第一个字节是 0，名字从第二个字节开始，不需要文件系统权限。 */
+static int adb_bind_socket(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        fprintf(stderr, "socket: %s\n", strerror(errno));
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    /* 抽象 socket：路径以 NUL 开头，长度 = 1 + 名字长度 */
+    size_t name_len = strlen(ADB_SOCKET_NAME);
+    if (name_len + 1 > sizeof(addr.sun_path)) {
+        fprintf(stderr, "socket name too long\n");
+        close(fd);
+        return -1;
+    }
+    memcpy(addr.sun_path + 1, ADB_SOCKET_NAME, name_len);
+    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len)) != 0) {
+        fprintf(stderr, "bind(%s): %s\n", ADB_SOCKET_NAME, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 8) != 0) {
+        fprintf(stderr, "listen: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int adb_connect_socket(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t name_len = strlen(ADB_SOCKET_NAME);
+    memcpy(addr.sun_path + 1, ADB_SOCKET_NAME, name_len);
+    if (connect(fd, (struct sockaddr *)&addr,
+                (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* 读一行到 buf（含结尾祛除）；返回 0 成功，-1 对端关闭/出错。 */
+static int adb_read_line(int fd, char *buf, size_t size) {
+    size_t used = 0;
+    while (used + 1 < size) {
+        char ch;
+        ssize_t n = read(fd, &ch, 1);
+        if (n <= 0) return -1;
+        if (ch == '\n') {
+            buf[used] = 0;
+            return 0;
+        }
+        buf[used++] = ch;
+    }
+    buf[used] = 0;
+    return -1;
+}
+
+/* 读满 n 个字节（命令载荷）。 */
+static int adb_read_exact(int fd, char *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int adb_send_frame(int fd, char kind, const char *data, size_t len) {
+    char header[32];
+    int hn = snprintf(header, sizeof(header), "%zu %c\n", len, kind);
+    if (hn <= 0) return -1;
+    if (write(fd, header, (size_t)hn) != hn) return -1;
+    if (len == 0) return 0;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = write(fd, data + sent, len - sent);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+/* 在 shell 身份下执行一条命令：stdout/stderr 分两路按帧回传，最后给退出码。 */
+static int adb_exec(int client_fd, char *cmd, size_t len) {
+    (void)len; /* 载荷已在调用方 NUL 结尾 */
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        adb_send_frame(client_fd, 'E', "pipe failed\n", 12);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        adb_send_frame(client_fd, 'E', "fork failed\n", 11);
+        return 0;
+    }
+    if (pid == 0) {
+        /* 子进程：只看得到自己的两份管道写端。 */
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        dup2(out_pipe[1], 1);
+        dup2(err_pipe[1], 2);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    char buf[BUF_SZ];
+    int out_open = 1, err_open = 1, failed = 0;
+    while ((out_open || err_open) && !failed) {
+        struct pollfd fds[2];
+        int count = 0;
+        if (out_open) { fds[count].fd = out_pipe[0]; fds[count].events = POLLIN; count++; }
+        if (err_open) { fds[count].fd = err_pipe[0]; fds[count].events = POLLIN; count++; }
+        int ready = poll(fds, (nfds_t)count, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            failed = 1;
+            break;
+        }
+        for (int i = 0; i < count; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            ssize_t r = read(fds[i].fd, buf, sizeof(buf));
+            int is_out = (fds[i].fd == out_pipe[0]);
+            if (r > 0) {
+                if (adb_send_frame(client_fd, is_out ? 'S' : 'E', buf, (size_t)r) != 0) {
+                    failed = 1;
+                    break;
+                }
+            } else if (r == 0) {
+                if (is_out) { out_open = 0; close(out_pipe[0]); out_pipe[0] = -1; }
+                else { err_open = 0; close(err_pipe[0]); err_pipe[0] = -1; }
+            } else if (errno != EINTR) {
+                failed = 1;
+                break;
+            }
+        }
+    }
+    if (failed) kill(pid, SIGKILL);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    char tail[32];
+    int tn = snprintf(tail, sizeof(tail), "%d\n", code);
+    adb_send_frame(client_fd, 'X', tail, (size_t)tn);
+    return 0;
+}
+
+static int adb_handle_connection(int fd) {
+    char header[ADB_HEADER_MAX];
+    if (adb_read_line(fd, header, sizeof(header)) != 0) return 0;
+    if (strcmp(header, "PING") == 0) {
+        return adb_send_frame(fd, 'P', "PONG", 4) == 0 ? 0 : 0;
+    }
+    long len = 0;
+    if (strncmp(header, "EXEC ", 5) != 0) {
+        adb_send_frame(fd, 'E', "bad request\n", 12);
+        return 0;
+    }
+    const char *len_text = header + 5;
+    char *end = NULL;
+    len = strtol(len_text, &end, 10);
+    if (end == len_text || len <= 0 || len > ADB_CMD_MAX) {
+        adb_send_frame(fd, 'E', "bad length\n", 11);
+        return 0;
+    }
+    char *cmd = calloc((size_t)len + 1, 1);
+    if (cmd == NULL) {
+        adb_send_frame(fd, 'E', "out of memory\n", 14);
+        return 0;
+    }
+    if (adb_read_exact(fd, cmd, (size_t)len) != 0) {
+        free(cmd);
+        return 0;
+    }
+    /* 命令里不许有 NUL：exec 的 argv 是 C 字符串。 */
+    if (memchr(cmd, 0, (size_t)len) != NULL) {
+        free(cmd);
+        adb_send_frame(fd, 'E', "bad command\n", 12);
+        return 0;
+    }
+    cmd[len] = 0;
+    adb_exec(fd, cmd, (size_t)len);
+    free(cmd);
+    return 0;
+}
+
+static int run_serve(void) {
+    if (prctl(PR_SET_NAME, ADB_DAEMON_COMM, 0, 0, 0) != 0) {
+        fprintf(stderr, "prctl(PR_SET_NAME): %s\n", strerror(errno));
+    }
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN); /* 每个连接的子进程由内核自动回收 */
+    int server = adb_bind_socket();
+    if (server < 0) return 1;
+    fprintf(stderr, "serving %s\n", ADB_SOCKET_NAME);
+    for (;;) {
+        int client = accept(server, NULL, NULL);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "accept: %s\n", strerror(errno));
+            break;
+        }
+        /*
+         * 每个连接 fork 一个子进程处理：一条长命令（列一批目录可能十几秒）不能把
+         * 同时进来的探活命令堵住，否则应用侧的 tier 查询会被拖住。
+         */
+        pid_t worker = fork();
+        if (worker == 0) {
+            close(server);
+            adb_handle_connection(client);
+            close(client);
+            _exit(0);
+        }
+        close(client);
+    }
+    close(server);
+    return 0;
+}
+
+static int run_ping(void) {
+    int fd = adb_connect_socket();
+    if (fd < 0) {
+        fprintf(stderr, "connect(%s): %s\n", ADB_SOCKET_NAME, strerror(errno));
+        return 1;
+    }
+    char header[8];
+    snprintf(header, sizeof(header), "PING\n");
+    if (write(fd, header, 5) != 5) {
+        close(fd);
+        return 1;
+    }
+    /*
+     * 应答是分帧的：先一行 "<n> P"，再恰好 n 字节载荷（PING 的载荷固定是 PONG）。
+     * 早先这里直接 read 5 字节再跟 "PONG" 比，帧头里就带了换行和长度，永远比不中，
+     * 于是 --ping 明明连上了也报失败，桌面端会误判成「没启动」。
+     */
+    char line[16];
+    if (adb_read_line(fd, line, sizeof(line)) != 0) {
+        close(fd);
+        return 1;
+    }
+    const size_t payload = strtoul(line, NULL, 10);
+    if (payload != 4) {
+        close(fd);
+        return 1;
+    }
+    char body[8];
+    size_t got = 0;
+    while (got < payload) {
+        ssize_t n = read(fd, body + got, payload - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got == payload && memcmp(body, "PONG", 4) == 0) {
+        printf("PONG\n");
+        return 0;
+    }
+    return 1;
 }

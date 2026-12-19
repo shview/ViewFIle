@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:file_selector/file_selector.dart';
@@ -7,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'core/adb_privilege.dart';
 import 'core/desktop_control.dart';
 import 'core/diagnostic_log.dart';
 import 'core/viewfile_core.dart';
@@ -25,6 +27,9 @@ void main(List<String> arguments) {
 }
 
 class ViewFileApp extends StatefulWidget {
+  /// 测试用开关：置 true 时不读也不写「上次设备」（避免本机文件影响「多台设备要选」的用例）。
+  static bool lastDeviceMemoryDisabled = false;
+
   const ViewFileApp({
     super.key,
     this.adb,
@@ -142,10 +147,52 @@ class _DesktopHomeState extends State<_DesktopHome> {
   bool _discoveryRequested = false;
   bool _syncRequested = false;
   bool _switchingAdb = false;
+
+  /// 「ADB 授权」通道（桌面端用 adb 拉起的 shell 守护进程）的最近一次探测结果。
+  AdbPrivilegeStatus? _adbPrivilege;
+  String? _adbPrivilegeSerial;
+  bool _adbPrivilegePending = false;
   List<DesktopDevice> _devices = [];
   List<DesktopSnapshotSummary> _history = [];
   String? _serial;
   String? _manualSerial;
+
+  /// 上次用过的设备（写进本机设置目录）。多台同时连着时用它决定默认接哪台。
+  String? _rememberedSerial = _readRememberedSerial();
+
+  static String? _rememberedSerialPath() {
+    final base = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['HOME'];
+    return base == null ? null : '$base\\ViewFile Desktop\\last-device.txt';
+  }
+
+  static String? _readRememberedSerial() {
+    if (ViewFileApp.lastDeviceMemoryDisabled) return null;
+    final path = _rememberedSerialPath();
+    if (path == null) return null;
+    try {
+      final text = File(path).readAsStringSync().trim();
+      return text.isEmpty ? null : text;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _rememberSerial(String serial) {
+    if (ViewFileApp.lastDeviceMemoryDisabled) return;
+    if (serial == _rememberedSerial) return;
+    final path = _rememberedSerialPath();
+    if (path == null) return;
+    try {
+      final file = File(path);
+      file.parent.createSync(recursive: true);
+      file.writeAsStringSync('$serial\n');
+      _rememberedSerial = serial;
+      DesktopLog.info('remembered device $serial');
+    } catch (_) {
+      // 记不住就退回「每次问你要选哪台」，不影响连接。
+    }
+  }
   DesktopDevice? _indexedDevice;
   DesktopIndex? _liveIndex;
   int? _seenContentRevision;
@@ -527,12 +574,19 @@ class _DesktopHomeState extends State<_DesktopHome> {
         .where((device) => device.serial == _serial)
         .firstOrNull;
     final ready = next.where((device) => device.ready).toList();
+    // 多台同时连着时，默认接上次用过的那台：来回拔插/换机不用每次在菜单里点。
+    final remembered = _rememberedSerial == null
+        ? null
+        : next
+              .where((device) => device.serial == _rememberedSerial && device.ready)
+              .firstOrNull;
     final selected =
         retained != null && (retained.ready || retained.serial == _manualSerial)
         ? retained
         : ready.length == 1
         ? ready.single
-        : retained ?? (next.length == 1 ? next.single : null);
+        : remembered ?? retained ?? (next.length == 1 ? next.single : null);
+    if (selected != null && selected.ready) _rememberSerial(selected.serial);
     final changed =
         next.length != _devices.length ||
         !next.indexed.every((item) {
@@ -647,6 +701,22 @@ class _DesktopHomeState extends State<_DesktopHome> {
               _seenContentRevision != data.contentRevision ||
               _lastUpdate == null ||
               _indexedDevice?.serial != target.serial);
+      if (online && !_adbPrivilegePending && _adbPrivilegeSerial != target.serial) {
+        // 每次连上（或换了设备）探一次「ADB 授权」通道：没有 root、也没装 Shizuku 的手机靠它。
+        _adbPrivilegePending = true;
+        final probeTarget = target;
+        unawaited(() async {
+          final status = await AdbPrivilege.ensure(adb: _adb, device: probeTarget);
+          DesktopLog.info('ADB privilege for ${probeTarget.serial}: ${status.label}');
+          if (mounted) {
+            setState(() {
+              _adbPrivilege = status;
+              _adbPrivilegeSerial = probeTarget.serial;
+            });
+          }
+          _adbPrivilegePending = false;
+        }());
+      }
       if (online) {
         final elapsed = DateTime.now().difference(started);
         nextDelay =
@@ -1023,6 +1093,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
             phoneConnected: _online,
             health: _health,
             entries: _activeIndex?.length,
+            adbPrivilege: _adbPrivilege?.label,
           ),
           onAppearance: (mode) => unawaited(widget.onAppearance(mode)),
           onLogToFile: (value) {

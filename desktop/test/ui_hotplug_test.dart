@@ -81,6 +81,8 @@ Future<void> _advance(WidgetTester tester, Duration duration) async {
 }
 
 void main() {
+  // 「上次用过的设备」会读本机文件；测试里关掉，保持「两台设备都要选」的预期。
+  ViewFileApp.lastDeviceMemoryDisabled = true;
   test('ADB long listing preserves optional transport identity', () async {
     final devices = await _EnumerationAdb().devices();
     expect(devices.map((it) => it.serial), ['abc', 'def']);

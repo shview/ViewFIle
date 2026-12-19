@@ -22,6 +22,7 @@ class SettingsPageState {
     this.rootGranted,
     this.storageGranted,
     this.watcherMode,
+    this.adbPrivilege,
   });
 
   final ThemeMode appearance;
@@ -42,6 +43,9 @@ class SettingsPageState {
 
   /// 监听模式（fanotify / inotify / …）；`null` 表示未知。
   final String? watcherMode;
+
+  /// 「ADB 授权」通道状态（桌面端用 adb 拉起的 shell 守护进程）；null 表示还没探测。
+  final String? adbPrivilege;
 
   /// 三个开关是否至少有值可显示。
   bool get hasPhoneSettings =>
@@ -169,6 +173,7 @@ class SettingsPage extends StatelessWidget {
                   _valueRow(c, '连接状态', state.health ?? '未知'),
                   _valueRow(c, '索引条目数', state.entries == null ? '未知' : '${state.entries}'),
                   _valueRow(c, '监听模式', state.watcherMode ?? '未知'),
+                  _valueRow(c, 'ADB 授权', state.adbPrivilege ?? '未探测'),
                   const SizedBox(height: 10),
                   Row(
                     children: [

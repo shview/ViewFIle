@@ -994,8 +994,12 @@ object Engine {
             Area("/data/data", "/data/data", depth = if (deepData) 0 else 2),
             Area("/data/local/tmp", "/data/local/tmp"),
         )
-        // Shizuku 的 shell 身份使用共享存储视图和 tmp，不能读 /data/data。
+        // Shizuku 与 ADB 授权通道都是 shell 身份：使用共享存储视图和 tmp，不能读 /data/data。
         PrivShell.Tier.SHIZUKU -> listOf(
+            Area("/storage/emulated/0/Android", "/storage/emulated/0/Android"),
+            Area("/data/local/tmp", "/data/local/tmp"),
+        )
+        PrivShell.Tier.ADB_SHELL -> listOf(
             Area("/storage/emulated/0/Android", "/storage/emulated/0/Android"),
             Area("/data/local/tmp", "/data/local/tmp"),
         )
