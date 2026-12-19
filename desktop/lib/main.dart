@@ -30,6 +30,9 @@ class ViewFileApp extends StatefulWidget {
   /// 测试用开关：置 true 时不读也不写「上次设备」（避免本机文件影响「多台设备要选」的用例）。
   static bool lastDeviceMemoryDisabled = false;
 
+  /// 测试用开关：置 true 时不查设备友好名（会起一次带超时的 adb 调用，测试里会留下待定计时器）。
+  static bool deviceLabelsDisabled = false;
+
   const ViewFileApp({
     super.key,
     this.adb,
@@ -155,6 +158,9 @@ class _DesktopHomeState extends State<_DesktopHome> {
   List<DesktopDevice> _devices = [];
   List<DesktopSnapshotSummary> _history = [];
   String? _serial;
+  /// db devices 报的是代号时用它显示友好名（例如 22041211AC -> Redmi K50）。
+  final Map<String, String> _deviceLabels = {};
+
   String? _manualSerial;
 
   /// 上次用过的设备（写进本机设置目录）。多台同时连着时用它决定默认接哪台。
@@ -178,6 +184,18 @@ class _DesktopHomeState extends State<_DesktopHome> {
     }
   }
 
+  /// Resolve the friendly display name once per ready device (cheap props query).
+  void _resolveDeviceLabel(DesktopDevice device) {
+    if (ViewFileApp.deviceLabelsDisabled) return;
+    if (_deviceLabels.containsKey(device.serial)) return;
+    unawaited(
+      _adb.friendlyName(device).then((value) {
+        if (!mounted || _closing || value.isEmpty) return;
+        if (_deviceLabels[device.serial] == value) return;
+        setState(() => _deviceLabels[device.serial] = value);
+      }),
+    );
+  }
   void _rememberSerial(String serial) {
     if (ViewFileApp.lastDeviceMemoryDisabled) return;
     if (serial == _rememberedSerial) return;
@@ -586,7 +604,10 @@ class _DesktopHomeState extends State<_DesktopHome> {
         : ready.length == 1
         ? ready.single
         : remembered ?? retained ?? (next.length == 1 ? next.single : null);
-    if (selected != null && selected.ready) _rememberSerial(selected.serial);
+    if (selected != null && selected.ready) {
+      _rememberSerial(selected.serial);
+      _resolveDeviceLabel(selected);
+    }
     final changed =
         next.length != _devices.length ||
         !next.indexed.every((item) {
@@ -1621,7 +1642,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
       menuChildren: [
         for (final row in _devices)
           VfMenuItem<String>(
-            label: '${row.model} (${row.serial})',
+            label: '${_deviceLabels[row.serial] ?? row.model} (${row.serial})',
             value: row.serial,
             selected: row.serial == _serial,
             autofocus: row.serial == _serial || _devices.first == row,

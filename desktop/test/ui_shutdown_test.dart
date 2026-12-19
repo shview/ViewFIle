@@ -86,6 +86,8 @@ class _Store extends DesktopSnapshotStore {
 }
 
 void main() {
+  // 设备友好名解析会起一次带超时的 adb 调用，测试里关掉（否则留下待定计时器）。
+  ViewFileApp.deviceLabelsDisabled = true;
   testWidgets('window exit awaits a just-opening forward and stops polling', (
     tester,
   ) async {

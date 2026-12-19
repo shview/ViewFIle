@@ -216,6 +216,38 @@ class DesktopAdb {
   static bool _isTransfer(List<String> args) =>
       args.first == 'pull' || args.first == 'push';
 
+  /// Display names cached per serial: Xiaomi/Redmi advertise a code name in
+  /// `adb devices` (e.g. 22041211AC) while the marketing name lives in
+  /// ro.product.marketname (e.g. Redmi K50).
+  final Map<String, String> _friendlyNames = {};
+
+  Future<String> friendlyName(DesktopDevice device) async {
+    final fallback = device.model;
+    if (device.state != 'device') return fallback;
+    final cached = _friendlyNames[device.serial];
+    if (cached != null) return cached;
+    for (final prop in const [
+      'ro.product.marketname',
+      'ro.product.odm.marketname',
+      'ro.product.vendor.marketname',
+    ]) {
+      try {
+        final value = (await run(
+          ['shell', 'getprop', prop],
+          device: device,
+          timeout: const Duration(seconds: 3),
+        )).trim();
+        if (value.isNotEmpty) {
+          _friendlyNames[device.serial] = value;
+          return value;
+        }
+      } catch (_) {
+        // Missing property: try the next one, then fall back to the adb model.
+      }
+    }
+    _friendlyNames[device.serial] = fallback;
+    return fallback;
+  }
   Future<List<DesktopDevice>> devices() async {
     final result = await run([
       'devices',
