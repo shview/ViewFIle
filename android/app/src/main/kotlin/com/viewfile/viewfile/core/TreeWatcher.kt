@@ -224,6 +224,9 @@ class TreeWatcher(
                     running = true
                     rootMode = useRoot || useShizuku
                     usingShizuku = useShizuku && !useRoot
+                    // 每次新会话都重新给 fanotify 一次机会：上次可能是别的进程占着配额/权限。
+                    fanWatcherUnavailable = false
+                    fanWatcherActive = false
                     generation = ticket
                     dirtySession++
                     true
@@ -239,6 +242,15 @@ class TreeWatcher(
     /** 本次实例监视的目录数（0 = 空库期误启，需要被替换） */
     @Volatile var watchedDirCount = 0
         private set
+
+    /**
+     * fanotify 单点监听是否在生效。生效时清单里只有几个挂载点，不再喂三万个目录，
+     * 「不在清单里的目录」这个限制也就不存在了。事件是 `F <path>`。
+     */
+    @Volatile private var fanWatcherActive = false
+
+    /** 本会话内 fanotify 已经失败过，就不再重试，直接走逐目录 inotify。 */
+    @Volatile private var fanWatcherUnavailable = false
 
     fun isRunning() = running
 
@@ -301,6 +313,9 @@ class TreeWatcher(
             return
         }
         if (!isDesired(requestGeneration, requireRoot = true)) return
+        // fanotify 只在真 root 下有用（Shizuku 是 shell 身份，mark 不了 /data）。
+        // 成功就直接返回：不再喂三万个目录，也不再受 inotify 目录预算限制。
+        if (!useShizuku && tryStartFanWatcher(requestGeneration, backend, bin, replacingCoverage)) return
         val cap = readWatchCapacity(useShizuku)
         val selection = selectWatchDirs(cap)
         val candidates = selection.candidates
@@ -478,6 +493,184 @@ class TreeWatcher(
         }
     }
 
+    /**
+     * 试一次单点 fanotify（只在真 root 下）。成功就把进程交给 rootProc 并返回 true，
+     * 调用方不再走「喂三万个目录」的 inotify 路径。
+     *
+     * 失败的处理：清理进程、记一条日志、本会话不再重试，返回 false 让调用方退回 inotify。
+     * 事件流中途出问题走 [enqueueProtocolFailure]（和 inotify 一样先回退到媒体观察 + 全量发现，
+     * 下一次 refresh 会重新拉起 inotify 辅助进程，因为 [fanWatcherUnavailable] 已经置上）。
+     */
+    private fun tryStartFanWatcher(
+        requestGeneration: Long,
+        backend: WatcherHelperBackend,
+        bin: String,
+        replacingCoverage: Boolean,
+    ): Boolean {
+        if (fanWatcherUnavailable || usingShizuku) return false
+        val identityPattern = nativeHelperIdentityPattern(bin) ?: run {
+            Log.w(TAG, "missing or unsafe ViewFile helper identity; fanotify skipped")
+            return false
+        }
+        val roots = WatcherProtocol.FAN_MARK_ROOTS
+        if (!persistHelperPending(backend, bin)) {
+            Log.w(TAG, "cannot persist native helper ownership; fanotify launch blocked")
+            fanWatcherUnavailable = true
+            return false
+        }
+        var startupProcess: Process? = null
+        try {
+            val p = ProcessBuilder("su", "-c", "nsenter -t 1 -m " + shq(bin)).start()
+            startupProcess = p
+            markHelperLaunched(false, identityPattern)
+            val ready = AtomicReference<WatcherProtocol.Ready?>(null)
+            val firstLine = AtomicReference<String?>(null)
+            val readyLatch = CountDownLatch(1)
+            val decisionLatch = CountDownLatch(1)
+            val accepted = AtomicBoolean(false)
+            val stderr = StringBuffer()
+
+            // fanotify 模式先声明模式，再喂挂载点清单（只有几条，不再是三万个目录）。
+            Thread({
+                try {
+                    BufferedWriter(OutputStreamWriter(p.outputStream)).use { w ->
+                        for (line in WatcherProtocol.fanFeedLines(roots)) w.write(line + "\n")
+                        w.flush()
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "fanotify feed failed: ${t.message}")
+                }
+            }, "vf-fan-feed").apply { isDaemon = true }.start()
+
+            Thread({
+                try {
+                    BufferedReader(InputStreamReader(p.inputStream)).use { r ->
+                        val line = r.readLine()
+                        firstLine.set(line)
+                        ready.set(WatcherProtocol.parseReady(line))
+                        readyLatch.countDown()
+                        decisionLatch.await()
+                        if (!accepted.get()) return@use
+                        while (true) {
+                            val event = r.readLine() ?: break
+                            if (!handleFanEvent(event)) return@use
+                        }
+                    }
+                } catch (_: Throwable) {
+                    readyLatch.countDown()
+                }
+                if (accepted.get()) {
+                    Log.w(TAG, "vfwatch(fanotify) exited" +
+                            if (stderr.isNotBlank()) ": ${stderr.take(200)}" else "")
+                    enqueueProtocolFailure(requestGeneration, p, "fanotify watcher exited")
+                }
+            }, "vf-fan-read").apply { isDaemon = true }.start()
+            Thread({
+                try {
+                    p.errorStream.bufferedReader().use { r ->
+                        val buf = CharArray(256)
+                        while (stderr.length < 1000) {
+                            val n = r.read(buf)
+                            if (n < 0) break
+                            stderr.append(buf, 0, minOf(n, 1000 - stderr.length))
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }, "vf-fan-err").apply { isDaemon = true }.start()
+
+            val received = awaitReady(readyLatch)
+            val handshake = ready.get()
+            val healthy = isDesired(requestGeneration, requireRoot = true) && received &&
+                    handshake != null && p.isAlive &&
+                    handshake.mode == WatcherProtocol.WatchMode.FANOTIFY &&
+                    WatcherProtocol.coversExpected(roots.size, handshake)
+            if (!healthy) {
+                fanWatcherUnavailable = true
+                decisionLatch.countDown()
+                Log.w(TAG, "fanotify unavailable " +
+                        "(ready=${firstLine.get() ?: "none"}, stderr=${stderr.take(200)}); " +
+                        "falling back to per-directory inotify")
+                cleanupProcess(p, requestGeneration,
+                    allowGlobalPkill = isCurrentOwner(this, requestGeneration))
+                return false
+            }
+            val committed = synchronized(lifecycleLock) {
+                if (isDesiredLocked(requestGeneration, requireRoot = true) && rootProc == null) {
+                    rootProc = p
+                    rootProcGeneration = requestGeneration
+                    // fanotify 覆盖的是整个挂载点：目录数按「全覆盖」记，并且不再有 inotify 清单。
+                    watchedDirCount = Int.MAX_VALUE
+                    installedNativePaths = emptySet()
+                    watchCapacity = null
+                    fanWatcherActive = true
+                    accepted.set(true)
+                    true
+                } else false
+            }
+            decisionLatch.countDown()
+            if (!committed) {
+                fanWatcherActive = false
+                cleanupProcess(p, requestGeneration,
+                    allowGlobalPkill = isCurrentOwner(this, requestGeneration))
+                return false
+            }
+            startupProcess = null
+            // 共享存储（/storage/emulated/0）是独立的 FUSE 挂载，fanotify 的挂载 mark
+            // 不一定覆盖得到；媒体观察 + 兜底轮询照旧装着，共享区才不会退化成只靠全量遍历。
+            installMediaObserverIfCurrent(requestGeneration)
+            Log.i(TAG, "fanotify watcher ready via su " +
+                    "(marks ${handshake.installed}/${roots.size}, roots=${roots.joinToString(",")})")
+            if (replacingCoverage) markDirty(null)
+            return true
+        } catch (t: Throwable) {
+            fanWatcherUnavailable = true
+            fanWatcherActive = false
+            Log.w(TAG, "fanotify start failed: ${t.message}; falling back to per-directory inotify")
+            startupProcess?.let {
+                cleanupProcess(it, requestGeneration,
+                    allowGlobalPkill = isCurrentOwner(this, requestGeneration))
+            }
+            return false
+        }
+    }
+
+    /** 等到 ready 行或超时；超时/被替换都返回 false。 */
+    private fun awaitReady(latch: CountDownLatch): Boolean {
+        val deadline = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(WatcherProtocol.READY_TIMEOUT_MS)
+        while (true) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) return false
+            try {
+                if (latch.await(minOf(TimeUnit.NANOSECONDS.toMillis(remaining), 100L),
+                        TimeUnit.MILLISECONDS)) {
+                    return true
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+    }
+
+    /**
+     * 处理一条 fanotify 事件。返回 false 表示这一行不符合协议（调用方按失败收场、退回 inotify）。
+     * 路径映射不到的（不在索引范围内）只忽略，不放大成整范围同步。
+     */
+    private fun handleFanEvent(event: String?): Boolean {
+        if (event.isNullOrBlank()) return false
+        val path = WatcherProtocol.parseDirtyPath(event) ?: run {
+            Log.w(TAG, "invalid fanotify event: ${(event ?: "").take(80)}")
+            return false
+        }
+        val directory = resolveFanDirtyDirectory(path, { index.containsDir(it) }, ::dirtyParent)
+        if (directory == null) {
+            Log.d(TAG, "fanotify path outside the index: ${path.take(120)}")
+            return true
+        }
+        if (WatcherEventFilter.shouldTriggerSync(directory)) markDirty(directory)
+        return true
+    }
     /** reader 只投递失败；shell 清理和 observer 注册不占用主线程。 */
     private fun enqueueProtocolFailure(
         failedGeneration: Long,
@@ -589,7 +782,9 @@ class TreeWatcher(
                         probed++
                     }
                 }
-                if (++tick % PRIVILEGED_SAMPLE_PERIOD == 0 && rootMode) {
+                // fanotify 生效时特权区已经是整挂载点覆盖，不需要再抽样特权目录
+                // （抽样是 inotify 清单装不下时用来兜底的）。
+                if (++tick % PRIVILEGED_SAMPLE_PERIOD == 0 && rootMode && !fanWatcherActive) {
                     roots.filterTo(dirty) { isPrivilegedDirectory(it) && it !in covered && eligibleDirectory(it) }
                     if (!privilegedPaths.hasNext()) privilegedPaths = index.directoryPathIterator()
                     var sampled = 0
@@ -661,6 +856,8 @@ class TreeWatcher(
 
     /** 在跑的辅助进程覆盖的正是此刻会选出的那份清单。 */
     private fun watchListUnchangedLocked(): Boolean {
+        // fanotify 的清单是挂载点，与逐目录清单不可比；在跑就说明覆盖没变。
+        if (fanWatcherActive) return rootProc?.isAlive == true
         val capacity = watchCapacity ?: return false
         if (rootProc?.isAlive != true) return false
         val dirs = selectWatchDirs(capacity).dirs
@@ -683,6 +880,7 @@ class TreeWatcher(
             fallbackPoll?.cancel(false)
             fallbackPoll = null
             watchedDirCount = 0
+            fanWatcherActive = false
             p to obs
         }
         detached.second?.let {
