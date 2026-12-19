@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/engine_api.dart';
 import '../utils/archive_support.dart';
+import '../utils/file_category_store.dart';
 import '../utils/format.dart';
 import '../utils/recent_search_folders.dart';
 import '../utils/search_bookmarks.dart';
@@ -92,6 +93,10 @@ class _SearchPageState extends State<SearchPage> {
   int _scopeMode = 1; // 0=当前目录 1=全盘 2=当前界面
   bool _caseSensitive = false;
   String? _category;
+  /// 用户在设置里配置的文件类别（含内置 6 类）。
+  List<FileCategory> _categories = defaultCategories(); // ignore: prefer_final_fields
+  /// 当前选中类别对应的扩展名集合（空集合=不过滤）。
+  Set<String> _categoryExtensions = const {};
   final _sizeMin = TextEditingController();
   final _sizeMax = TextEditingController();
   String? _dateMode;
@@ -430,6 +435,8 @@ class _SearchPageState extends State<SearchPage> {
     hideDot: arguments.hideDot,
     caseSensitive: arguments.caseSensitive,
     forExport: forExport,
+    // 类别在界面上是「名称 + 扩展名集合」，引擎只认扩展名集合（与 category 叠加取交集）。
+    extensions: _categoryExtensions,
   );
 
   (int?, int?) _localDateBounds(DateTime now) {
@@ -469,6 +476,8 @@ class _SearchPageState extends State<SearchPage> {
 
   bool _matchCategoryLocal(Map e) {
     final name = (e['name'] as String? ?? '');
+    // 配置里的类别直接按它的扩展名集合过滤；配置缺失时沿用内置规则兜底。
+    if (_categoryExtensions.isNotEmpty) return _extIn(name, _categoryExtensions);
     switch (_category) {
       case 'image':
         return _extIn(name, _imageExts);
@@ -1423,22 +1432,17 @@ class _SearchPageState extends State<SearchPage> {
                 spacing: 6,
                 runSpacing: 4,
                 children: [
-                  for (final (cat, label) in const [
-                    (null, '全部'),
-                    ('image', '图片'),
-                    ('video', '视频'),
-                    ('audio', '音频'),
-                    ('doc', '文档'),
-                    ('apk', 'APK'),
-                    ('archive', '压缩包'),
-                  ])
+                  for (final (cat, label) in categoryChips(_categories))
                     FilterChip(
                       label: Text(label, style: const TextStyle(fontSize: 11)),
                       selected: _category == cat,
                       showCheckmark: false,
                       visualDensity: VisualDensity.compact,
                       onSelected: (_) {
-                        setState(() => _category = cat);
+                        setState(() {
+                          _category = cat;
+                          _categoryExtensions = categoryExtensions(_categories, cat);
+                        });
                         _filtersChanged();
                       },
                     ),

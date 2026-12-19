@@ -909,6 +909,8 @@ object Engine {
         hideDot: Boolean,
         caseSensitive: Boolean,
         forExport: Boolean = false,
+        // 自定义文件类别翻译成扩展名集合；空集合/未给表示不按扩展名过滤。
+        extensions: Set<String>? = null,
         cb: (id: Int, total: Int, ms: Double) -> Unit
     ) {
         searchExec.execute {
@@ -920,7 +922,9 @@ object Engine {
                 return@execute
             }
             repeat(2) {
-                val r = index.queryResult(query, Int.MAX_VALUE, scopes, category, hideDot, caseSensitive)
+                val r = index.queryResult(
+                    query, Int.MAX_VALUE, scopes, category, hideDot, caseSensitive, extensions,
+                )
                 // 「相关度」是 queryResult 自己给的顺序（完全相等 > 前缀 > 子串，档内按名），
                 // 不再重排；其余 key（name/size/time）一律交给 sortResult，name 升序即严格字母序。
                 if (shouldSortByQueryKey(sortKey)) index.sortResult(r, sortKey, sortDesc)

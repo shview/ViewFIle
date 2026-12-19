@@ -5,6 +5,8 @@ import '../api/engine_api.dart';
 import '../theme.dart';
 import '../utils/index_scope_options.dart';
 import 'diagnostics_section.dart';
+import 'file_category_editor.dart';
+import '../utils/file_category_store.dart';
 import 'index_scope_page.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -32,6 +34,9 @@ class _SettingsPageState extends State<SettingsPage>
   bool _rootChecking = false;
   bool _shizukuChecking = false;
   bool _dirty = false;
+  /// 用户可配置的文件类别（内置 6 类不可删）。
+  List<FileCategory> _categories = defaultCategories(); // ignore: prefer_final_fields
+
 
   @override
   void initState() {
@@ -46,6 +51,7 @@ class _SettingsPageState extends State<SettingsPage>
 
         _compactDb = p.getBool('compactDb') ?? false;
         _pathLines = p.getInt('pathLines') ?? 3;
+        _categories = parseCategories(p.getString('fileCategoryConfig'));
       });
     });
     _api.stats().then((s) {
@@ -284,6 +290,23 @@ class _SettingsPageState extends State<SettingsPage>
               ),
             ),
             const _SectionHeader('搜索'),
+            const _SectionHeader('文件类别'),
+            ListTile(
+              leading: const Icon(Icons.tune_outlined),
+              title: const Text('文件类别'),
+              subtitle: Text(
+                ' 个在用；搜索页的筛选按这里的名称与扩展名',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                final updated = await showCategoryEditor(context, _categories);
+                if (updated == null || !mounted) return;
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString('fileCategoryConfig', encodeCategories(updated));
+                if (mounted) setState(() => _categories = updated);
+              },
+            ),
             const _SectionHeader('权限'),
             ListTile(
               leading: const Icon(Icons.admin_panel_settings_outlined),

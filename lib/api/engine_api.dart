@@ -132,6 +132,7 @@ class EngineApi {
     bool hideDot = false,
     bool caseSensitive = false,
     bool forExport = false,
+    Set<String>? extensions,
   }) async =>
       Map<String, dynamic>.from(await _m.invokeMethod('searchStart', {
         'query': query,
@@ -142,6 +143,8 @@ class EngineApi {
         'hideDot': hideDot,
         'caseSensitive': caseSensitive,
         if (forExport) 'forExport': true,
+        if (extensions != null && extensions.isNotEmpty)
+          'extensions': extensions.toList(),
       }));
 
   /// 取会话一页（默认 300 条）

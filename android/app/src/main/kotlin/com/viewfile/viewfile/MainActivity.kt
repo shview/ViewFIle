@@ -292,7 +292,9 @@ class MainActivity : FlutterActivity() {
                         val hideDot = call.argument<Boolean>("hideDot") ?: false
                         val caseSensitive = call.argument<Boolean>("caseSensitive") ?: false
                         val forExport = call.argument<Boolean>("forExport") ?: false
-                        Engine.searchStartAsync(q, scopes, sortKey, sortDesc, category, hideDot, caseSensitive, forExport) { id, total, ms ->
+                        // 自定义类别翻译成的扩展名集合；界面不传或传空数组都表示不过滤。
+                        val extensions = call.argument<List<String>>("extensions")?.toSet()
+                        Engine.searchStartAsync(q, scopes, sortKey, sortDesc, category, hideDot, caseSensitive, forExport, extensions) { id, total, ms ->
                             main.post {
                                 result.success(mapOf("id" to id, "total" to total, "elapsedMs" to ms))
                             }

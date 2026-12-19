@@ -554,7 +554,8 @@ class SearchIndex {
         scopes: List<String>? = null,
         category: String? = null,
         hideDot: Boolean = false,
-        caseSensitive: Boolean = false
+        caseSensitive: Boolean = false,
+        extensions: Set<String>? = null
     ): QueryResult {
         val snap = snapshot
         val s = snap.soa ?: return QueryResult(snap, IntArray(0), 0)
@@ -591,6 +592,11 @@ class SearchIndex {
             .map { it.toByteArray(Charsets.UTF_8) }
         val wantCat = FileCategories.idOf(category)
         val cats = if (wantCat != 0.toByte()) categoryArray(snap) else null
+        // 自定义文件类别：界面把「名称 + 扩展名集合」翻译成这个参数，与 category 可叠加（取交集）。
+        // 空集合表示不过滤（用户把某个类别清空了就当没选），扩展名一律按小写比较。
+        val extFilter = extensions?.mapNotNull { e ->
+            e.trim().removePrefix(".").lowercase().takeIf { it.isNotEmpty() }
+        }?.toSet()?.takeIf { it.isNotEmpty() }
         val overrides = delta?.overrides?.takeIf { it.isNotEmpty() }
         var ids = IntArray(64)
         var hits = 0
@@ -637,6 +643,22 @@ class SearchIndex {
                 pool[IndexRows.nameStart(snap, i)] == '.'.code.toByte()
         }
 
+        /** 名字的后缀（不含点），小写；没有后缀时返回空串。 */
+        fun extensionOf(i: Int): String {
+            val pool = IndexRows.namePool(snap, i)
+            val start = IndexRows.nameStart(snap, i)
+            val end = IndexRows.nameEnd(snap, i)
+            var dot = end - 1
+            while (dot >= start) {
+                if (pool[dot] == '.'.code.toByte()) {
+                    return if (dot == end - 1) ""
+                    else String(pool, dot + 1, end - dot - 1, Charsets.UTF_8).lowercase()
+                }
+                dot--
+            }
+            return ""
+        }
+
         fun sizeOfRow(i: Int): Long {
             if (overrides != null) overrides[i]?.let { return it[0] }
             return if (i < baseN) s.size[i] else tail!!.size[i - baseN]
@@ -659,10 +681,11 @@ class SearchIndex {
             if (f.timeMin != null && mtimeOfRow(i) < f.timeMin!!) return false
             if (f.timeMax != null && mtimeOfRow(i) >= f.timeMax!!) return false
             if (cats != null && cats[i] != wantCat) return false
+            if (extFilter != null && extensionOf(i) !in extFilter) return false
             return true
         }
 
-        if (q.isEmpty() && !hasScope && !f.hasRange && cats == null) {
+        if (q.isEmpty() && !hasScope && !f.hasRange && cats == null && extFilter == null) {
             return QueryResult(snap, IntArray(0), 0)
         }
 
