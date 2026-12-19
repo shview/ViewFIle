@@ -20,6 +20,11 @@ import java.util.concurrent.atomic.AtomicReference
  * scanExec 串行提交活动索引写入，读盘和候选库构建各用独立队列。
  * searchExec 只读取已发布的内存快照。
  */
+/** 搜索结果排序键里，「相关度」表示不重排：`queryResult` 出结果时已经是相关度序。 */
+internal fun shouldSortByQueryKey(sortKey: String): Boolean = sortKey != SORT_RELEVANCE
+
+/** 与 Dart 侧 `_sortKey` 的取值约定一致；不认识的值会落到「不重排」（相关性序）。 */
+internal const val SORT_RELEVANCE = "relevance"
 object Engine {
     enum class State { IDLE, SCANNING, SYNCING, READY }
 
@@ -864,7 +869,9 @@ object Engine {
             }
             repeat(2) {
                 val r = index.queryResult(query, Int.MAX_VALUE, scopes, category, hideDot, caseSensitive)
-                if (sortKey != "name" || sortDesc) index.sortResult(r, sortKey, sortDesc)
+                // 「相关度」是 queryResult 自己给的顺序（完全相等 > 前缀 > 子串，档内按名），
+                // 不再重排；其余 key（name/size/time）一律交给 sortResult，name 升序即严格字母序。
+                if (shouldSortByQueryKey(sortKey)) index.sortResult(r, sortKey, sortDesc)
                 val id = synchronized(sessionLock) {
                     if (!forExport && !index.isCurrent(r)) return@synchronized null
                     val next = sessionGen.incrementAndGet()

@@ -102,7 +102,9 @@ class _SearchPageState extends State<SearchPage> {
   bool _choosingFolder = false;
   int _pathLines = 3; // 路径显示行数：1/2/3，0=自适应完整展开
 
-  String _sortKey = 'name';
+  /// 排序键：`relevance` 保留引擎给的相关度序（完全相等 > 前缀 > 子串，档内按名），
+  /// `name` 才是严格字母序；`size` / `time` 按大小与修改时间。
+  String _sortKey = 'relevance';
   bool _sortDesc = false;
 
   String _scopeDir = _kSdcard;
@@ -201,7 +203,7 @@ class _SearchPageState extends State<SearchPage> {
       _dateTo.text = p.getString('searchDateTo') ?? '';
       _showHidden = p.getBool('showHidden') ?? false;
       _pathLines = p.getInt('pathLines') ?? 3;
-      _sortKey = p.getString('sortKey') ?? 'name';
+      _sortKey = p.getString('sortKey') ?? 'relevance';
       _sortDesc = p.getBool('sortDesc') ?? false;
       _prefsLoaded = true;
     });
@@ -1278,6 +1280,7 @@ class _SearchPageState extends State<SearchPage> {
         title: const Text('排序'),
         children: [
           for (final (k, label) in const [
+            ('relevance', '相关度（默认）'),
             ('name', '名称'),
             ('size', '大小'),
             ('time', '修改时间'),
@@ -1290,13 +1293,15 @@ class _SearchPageState extends State<SearchPage> {
                   : const Icon(Icons.radio_button_unchecked),
               onTap: () => Navigator.pop(context, k),
             ),
-          ListTile(
-            title: Text(_sortDesc ? '当前：降序' : '当前：升序'),
-            subtitle: const Text('点击切换'),
-            dense: true,
-            trailing: const Icon(Icons.swap_vert),
-            onTap: () => Navigator.pop(context, 'desc'),
-          ),
+          // 相关度序本身没有升/降序，这条只在 name / size / time 下出现。
+          if (_sortKey != 'relevance')
+            ListTile(
+              title: Text(_sortDesc ? '当前：降序' : '当前：升序'),
+              subtitle: const Text('点击切换'),
+              dense: true,
+              trailing: const Icon(Icons.swap_vert),
+              onTap: () => Navigator.pop(context, 'desc'),
+            ),
         ],
       ),
     );

@@ -126,7 +126,7 @@ class EngineApi {
   Future<Map<String, dynamic>> searchStart(
     String query, {
     List<String>? scopes,
-    String sortKey = 'name',
+    String sortKey = 'relevance',
     bool sortDesc = false,
     String? category,
     bool hideDot = false,

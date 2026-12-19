@@ -184,6 +184,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // 排序：name | size | time
   String _sortKey = 'name';
   bool _sortDesc = false;
+
+  /// 传给引擎的排序键：浏览页只有 name/size/time。搜索页可能把 `relevance`
+  /// 写进同一个偏好键（`sortKey`），这里不认识的值一律按名称排序，
+  /// 免得浏览结果的顺序变成相关度序。
+  String get _engineSortKey =>
+      _sortKey == 'size' || _sortKey == 'time' ? _sortKey : 'name';
   bool _showHidden = false;
   bool _compactDb = false;
   String _tier = 'NONE'; // ROOT | SHIZUKU | NONE
@@ -600,7 +606,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final r = await _api.searchStart(
         q,
         scopes: scopes,
-        sortKey: _sortKey,
+        sortKey: _engineSortKey,
         sortDesc: _sortDesc,
         category: _category,
         hideDot: !_showHidden,
