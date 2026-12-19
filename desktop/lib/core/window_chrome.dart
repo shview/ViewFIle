@@ -66,6 +66,10 @@ class WindowChrome {
 
   static Future<void> minimize() => _command('minimize');
 
+  /// 让原生层起一次系统移动循环（拖动窗口）。Flutter 侧先拿到鼠标按下，
+  /// 系统再接管拖动与 Aero Snap；已最大化时原生层会先按光标位置还原。
+  static Future<void> startDrag() => _command('drag');
+
   static Future<void> close() => _command('close');
 
   /// Maximize, or restore when already maximized. The runner keeps the truth;

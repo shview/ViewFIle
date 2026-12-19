@@ -1,8 +1,12 @@
-﻿#include "win32_window.h"
+#include "win32_window.h"
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
 #include <windowsx.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <algorithm>
 
 #include "resource.h"
 
@@ -37,9 +41,105 @@ int ResizeFrame(HWND window) {
          GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
 }
 
+// 诊断日志：设了 VIEWFILE_WINDOW_LOG 环境变量才写文件，生产环境完全不参与。
+// 命中测试与标题条消息的现场（鼠标屏幕坐标、换算出的客户区坐标、返回码）。
+void WindowLog(const char* fmt, ...) {
+  static FILE* file = nullptr;
+  static bool checked = false;
+  if (!checked) {
+    checked = true;
+    wchar_t path[MAX_PATH];
+    if (GetEnvironmentVariableW(L"VIEWFILE_WINDOW_LOG", path, MAX_PATH) > 0) {
+      FILE* opened = nullptr;
+      if (_wfopen_s(&opened, path, L"a") == 0) {
+        file = opened;
+      }
+    }
+  }
+  if (file == nullptr) {
+    return;
+  }
+  SYSTEMTIME now;
+  GetLocalTime(&now);
+  fprintf(file, "%02d:%02d:%02d.%03d ", now.wHour, now.wMinute, now.wSecond,
+          now.wMilliseconds);
+  va_list args;
+  va_start(args, fmt);
+  vfprintf(file, fmt, args);
+  va_end(args);
+  fprintf(file, "\n");
+  fflush(file);
+}
 int ScaledDips(HWND window, int dips) {
   return MulDiv(dips, static_cast<int>(GetDpiForWindow(window)), 96);
 }
+// 标题条上的按下：自己判双击、自己起移动（系统给的命中码在最大化状态下不可靠）。
+enum class CaptionAction { kNone, kToggleZoom, kMove };
+
+CaptionAction StartCaptionDrag(HWND window, LPARAM lparam) {
+  const POINT screen_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+  POINT client_point = screen_point;
+  ScreenToClient(window, &client_point);
+  RECT client;
+  GetClientRect(window, &client);
+  const int caption = ScaledDips(window, kCaptionHeightDips);
+  const int buttons = ScaledDips(window, kCaptionButtonsWidthDips);
+  // 没最大化时把拖动留给系统（DefWindowProc 的标题条处理，实测可用）；这里只接最大化。
+  if (!IsZoomed(window)) {
+    return CaptionAction::kNone;
+  }
+
+  if (client_point.y < 0 || client_point.y >= caption || client_point.x < 0 ||
+      client_point.x >= client.right - buttons) {
+    return CaptionAction::kNone;
+  }
+
+  // 双击判定：同一位置、在系统双击时间内。窗口类加了 CS_DBLCLKS，但非客户区的
+  // 双击消息在移动循环里会被吞掉，所以自己记时间更可靠。
+  static DWORD last_click_at = 0;
+  static POINT last_click_point = {0, 0};
+  const DWORD now = GetTickCount();
+  const bool double_click =
+      now - last_click_at <= static_cast<DWORD>(GetDoubleClickTime()) &&
+      abs(screen_point.x - last_click_point.x) <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+      abs(screen_point.y - last_click_point.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+  last_click_at = now;
+  last_click_point = screen_point;
+  if (double_click) {
+    WindowLog("caption double click -> toggle zoom");
+    PostMessage(window, WM_SYSCOMMAND, IsZoomed(window) ? SC_RESTORE : SC_MAXIMIZE, 0);
+    return CaptionAction::kToggleZoom;
+  }
+
+  if (IsZoomed(window)) {
+    // 拖已最大化的窗口：先按光标在窗口里的相对位置还原，再交给系统的移动循环。
+    // 系统自己的「拖最大化标题条还原」在这里没生效过。
+    RECT maximized;
+    GetWindowRect(window, &maximized);
+    const int zoomed_width =
+        std::max(1, static_cast<int>(maximized.right - maximized.left));
+    const int zoomed_height =
+        std::max(1, static_cast<int>(maximized.bottom - maximized.top));
+    const double fx =
+        static_cast<double>(screen_point.x - maximized.left) / zoomed_width;
+    const double fy =
+        static_cast<double>(screen_point.y - maximized.top) / zoomed_height;
+    ShowWindow(window, SW_RESTORE);
+    RECT restored;
+    GetWindowRect(window, &restored);
+    const int width = restored.right - restored.left;
+    const int height = restored.bottom - restored.top;
+    SetWindowPos(window, nullptr,
+                 screen_point.x - static_cast<int>(fx * static_cast<double>(width)),
+                 screen_point.y - static_cast<int>(fy * static_cast<double>(height)),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    WindowLog("restored for drag: fx=%.2f fy=%.2f w=%d h=%d", fx, fy, width, height);
+  }
+  WindowLog("caption down -> system move loop");
+  SendMessage(window, WM_SYSCOMMAND, SC_MOVE | 0x0002, lparam);
+  return CaptionAction::kMove;
+}
+
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
@@ -270,39 +370,56 @@ Win32Window::MessageHandler(HWND hwnd,
       // 客户区坐标：最大化时客户区相对窗口有 frame 的内缩，ScreenToClient 已经算进去了。
       const int x = screen_point.x;
       const int y = screen_point.y;
+      LRESULT result = HTCLIENT;
       if (!IsZoomed(hwnd)) {
         const int frame = ResizeFrame(hwnd);
         const bool left = x < frame;
         const bool right = x >= client.right - frame;
         const bool top = y < frame;
         const bool bottom = y >= client.bottom - frame;
-        if (top && left) return HTTOPLEFT;
-        if (top && right) return HTTOPRIGHT;
-        if (bottom && left) return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
-        if (left) return HTLEFT;
-        if (right) return HTRIGHT;
-        if (top) return HTTOP;
-        if (bottom) return HTBOTTOM;
+        if (top && left) result = HTTOPLEFT;
+        else if (top && right) result = HTTOPRIGHT;
+        else if (bottom && left) result = HTBOTTOMLEFT;
+        else if (bottom && right) result = HTBOTTOMRIGHT;
+        else if (left) result = HTLEFT;
+        else if (right) result = HTRIGHT;
+        else if (top) result = HTTOP;
+        else if (bottom) result = HTBOTTOM;
       }
-      const int caption = ScaledDips(hwnd, kCaptionHeightDips);
-      const int buttons = ScaledDips(hwnd, kCaptionButtonsWidthDips);
-      // 最大化时客户区相对窗口上边有 frame 的内缩：那条 8 像素的边也该算标题条，
-      // 否则贴着屏幕上沿按下会落到 HTCLIENT 上，拖不动。
-      const int captionTop = IsZoomed(hwnd) ? -ResizeFrame(hwnd) : 0;
-      if (y >= captionTop && y < caption && x >= 0 && x < client.right) {
-        if (x >= client.right - buttons) {
-          // The app paints and handles minimize / maximize / close here.
-          return HTCLIENT;
-        }
-        // HTCAPTION is what makes dragging, double-click to maximize / restore and
-        // dragging a maximized window back down the system's job.
-        return HTCAPTION;
+      // 拖动分成两条路走（都实测过）：
+      //  * 没最大化时把标题条交给系统（HTCAPTION）——系统的标题条拖动和 Aero Snap 都可用；
+      //  * 最大化时系统判命中不可靠（实测整条被判成按钮区/客户区），所以标题条保持
+      //    HTCLIENT，由 Flutter 的 onPanStart 让原生还原并起一次系统移动循环，双击由
+      //    onDoubleTap 切换最大化 / 还原。四边四角仍然返回上面的 HT*，缩放交给系统。
+      if (!IsZoomed(hwnd) && y >= 0 && y < ScaledDips(hwnd, kCaptionHeightDips) &&
+          x >= 0 && x < client.right - ScaledDips(hwnd, kCaptionButtonsWidthDips)) {
+        result = HTCAPTION;
       }
-      return HTCLIENT;
+      WindowLog("NCHITTEST raw=(%d,%d) client=(%d,%d) right=%d zoomed=%d -> %d",
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), x, y,
+                static_cast<int>(client.right), IsZoomed(hwnd),
+                static_cast<int>(result));
+      return result;
+    }
+
+    case WM_NCLBUTTONDOWN: {
+      // 系统按窗口样式自己判的命中码不可靠（实测最大化以后它把标题条判成按钮区，
+      // 拖动就没了），所以这里不看 wparam，按我们自己的坐标判：在标题条上就接管。
+      const auto drag = StartCaptionDrag(hwnd, lparam);
+      if (drag == CaptionAction::kToggleZoom) {
+        return 0;
+      }
+      if (drag == CaptionAction::kMove) {
+        return 0;
+      }
+      WindowLog("NCLBUTTONDOWN wparam=%d pt=(%d,%d) -> default", static_cast<int>(wparam),
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+      break;
     }
 
     case WM_NCLBUTTONDBLCLK: {
+      WindowLog("NCLBUTTONDBLCLK wparam=%d pt=(%d,%d)", static_cast<int>(wparam),
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
       // 自绘标题条没有原生 caption，DefWindowProc 不会替我们把双击变成最大化，
       // 只能自己接：双击标题条 = 最大化 / 还原（和系统窗口一致）。
       if (wparam == HTCAPTION) {

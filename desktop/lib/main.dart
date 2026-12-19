@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:file_selector/file_selector.dart';
@@ -1279,10 +1279,23 @@ class _DesktopHomeState extends State<_DesktopHome> {
               ],
             ),
           ),
-          // 空白的拖动区：不打手势，交给系统（HTCAPTION）处理拖动、双击
-          // 最大化和 Aero Snap。
+          // 空白拖动区。系统只在没最大化的窗口上把这条带子判成标题栏；最大化以后
+          // 点击会作为普通客户区事件进到 Flutter，所以这里同时接手势：按下拖动交给
+          // 原生起系统移动循环（Aero Snap 在那边），双击切换最大化 / 还原。
           Expanded(
-            child: Container(decoration: BoxDecoration(border: line)),
+            child: GestureDetector(
+              key: const ValueKey('window-drag-area'),
+              behavior: HitTestBehavior.opaque,
+              // 只在最大化时接管：没最大化时窗口的标题条由系统按 HTCAPTION 处理
+              // （拖动、Aero Snap 都是系统的），两边同时起移动循环会打架。
+              onPanStart: (_) => _maximized
+                  ? unawaited(WindowChrome.startDrag())
+                  : null,
+              onDoubleTap: _maximized
+                  ? () => unawaited(WindowChrome.toggleMaximize())
+                  : null,
+              child: Container(decoration: BoxDecoration(border: line)),
+            ),
           ),
           Container(
             width: _captionButtonsWidth,

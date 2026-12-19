@@ -3,6 +3,7 @@
 #include <dwmapi.h>
 #include <flutter/method_call.h>
 #include <flutter/standard_method_codec.h>
+#include <algorithm>
 
 #include <optional>
 #include <variant>
@@ -102,6 +103,33 @@ bool FlutterWindow::OnCreate() {
             ShowWindow(window, SW_MAXIMIZE);
           } else if (*action == "restore") {
             ShowWindow(window, SW_RESTORE);
+          } else if (*action == "drag") {
+            // 自绘标题条的拖动：系统只在没最大化的窗口上把那条带子判成标题栏，
+            // 最大化以后点击会作为客户区事件进到 Flutter，所以由这里起移动循环。
+            if (IsZoomed(window)) {
+              // 拖已最大化的窗口：先按光标在窗口里的相对位置还原，再交给系统拖动。
+              POINT cursor;
+              GetCursorPos(&cursor);
+              RECT maximized;
+              GetWindowRect(window, &maximized);
+              const int zoomed_width =
+                  std::max(1, static_cast<int>(maximized.right - maximized.left));
+              const int zoomed_height =
+                  std::max(1, static_cast<int>(maximized.bottom - maximized.top));
+              const double fx = static_cast<double>(cursor.x - maximized.left) / zoomed_width;
+              const double fy = static_cast<double>(cursor.y - maximized.top) / zoomed_height;
+              ShowWindow(window, SW_RESTORE);
+              RECT restored;
+              GetWindowRect(window, &restored);
+              const int width = restored.right - restored.left;
+              const int height = restored.bottom - restored.top;
+              SetWindowPos(window, nullptr,
+                           cursor.x - static_cast<int>(fx * static_cast<double>(width)),
+                           cursor.y - static_cast<int>(fy * static_cast<double>(height)),
+                           0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            }
+            ReleaseCapture();
+            SendMessage(window, WM_SYSCOMMAND, SC_MOVE | 0x0002, 0);
           } else if (*action == "close") {
             // The app's own close flow (disconnect, confirm, wait) runs on
             // WM_CLOSE, so the runner never destroys the window directly.
