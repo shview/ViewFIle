@@ -10,6 +10,7 @@ import '../utils/archive_support.dart';
 import '../utils/format.dart';
 import '../utils/index_bootstrap.dart';
 import '../utils/watcher_lifecycle.dart';
+import 'app_data_page.dart';
 import 'apps_page.dart';
 import 'apk_page.dart';
 import 'batch_rename_page.dart';
@@ -1863,6 +1864,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 if (picked != null && mounted) {
                   await _openSearch(appScope: picked);
                 }
+              },
+            ),
+            _drawerItem(
+              Icons.pie_chart_outline,
+              '应用数据',
+              subtitle: '按包名看占用与最大文件',
+              onTap: () async {
+                Navigator.pop(context);
+                final dir = await Navigator.push<String>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => AppDataPage(rootAvailable: _root),
+                  ),
+                );
+                // 在画像里点了某个文件：跳到它所在的目录。
+                if (dir != null && mounted) goBrowse(dir);
               },
             ),
             _drawerItem(

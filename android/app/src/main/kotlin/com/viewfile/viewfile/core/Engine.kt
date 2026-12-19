@@ -424,6 +424,152 @@ object Engine {
             "lastScanEntries" to lastScan?.let { it.files + it.dirs },
         )
     }
+
+    /**
+     * 应用数据画像：按包名汇总「三类根（/data/data、Android/data、Android/obb）各占多少、
+     * 子目录怎么分、最大的几个文件是哪些」。只读内存索引 + 只读 SQL：不查 su、不排同步、
+     * 不改任何状态。包从索引里的目录路径认出来，所以未索引的包不会出现在列表里。
+     */
+    fun appDataProfilesAsync(cb: (Map<String, Any?>) -> Unit) {
+        browseExec.execute {
+            val payload = runCatching { buildAppDataProfiles() }.getOrElse { error ->
+                Log.w("ViewFile/Apps", "app data profiles failed", error)
+                mapOf(
+                    "packages" to emptyList<Map<String, Any?>>(),
+                    "rootAvailable" to rootGranted,
+                    "error" to (error.message ?: "读取失败"),
+                )
+            }
+            cb(payload)
+        }
+    }
+
+    private fun buildAppDataProfiles(): Map<String, Any?> {
+        val roots = appRootsOf(index.directoryPaths())
+        if (roots.isEmpty()) {
+            return mapOf("packages" to emptyList<Map<String, Any?>>(), "rootAvailable" to rootGranted)
+        }
+        val largest = largestAppFiles(roots)
+        val packages = roots.entries.map { (pkg, kindRoots) ->
+            var total: Long? = null
+            val rootEntries = AppRootKind.entries.mapNotNull { kind ->
+                val path = kindRoots[kind] ?: return@mapNotNull null
+                val stat = index.statsFor(path)
+                if (stat != null) total = (total ?: 0L) + stat.recSize
+                mapOf(
+                    "kind" to kind.name,
+                    "label" to kind.label,
+                    "path" to path,
+                    "size" to stat?.recSize,
+                    "count" to stat?.recCount,
+                    "indexed" to (stat != null),
+                )
+            }
+            // 子目录只在私有根下拆；没索引到就留 null，界面显示「未知」。
+            val privateRoot = kindRoots[AppRootKind.PRIVATE]
+            val subdirs = APP_SUBDIR_NAMES.map { name ->
+                val stat = privateRoot?.let { index.statsFor(appSubdirPath(it, name)) }
+                mapOf(
+                    "name" to name,
+                    "size" to stat?.recSize,
+                    "count" to stat?.recCount,
+                    "indexed" to (stat != null),
+                )
+            }
+            Triple(pkg, total, mapOf(
+                "pkg" to pkg,
+                "roots" to rootEntries,
+                "subdirs" to subdirs,
+                "largest" to (largest[pkg] ?: emptyList<Map<String, Any?>>()),
+                "totalSize" to total,
+                "rootAvailable" to rootGranted,
+            ))
+        }.sortedWith { a, b ->
+            appProfileOrder(a.first, a.second, b.first, b.second)
+        }.map { it.third }
+        return mapOf("packages" to packages, "rootAvailable" to rootGranted)
+    }
+
+    /**
+     * 每个包最大的几个文件：只查一次「全局最大的若干行」，逐层批量补齐父行还原路径，
+     * 再按包根前缀分桶。绝不按包各查一次；补链最多 12 层（超过就跳过这一行）。
+     */
+    private fun largestAppFiles(
+        roots: Map<String, Map<AppRootKind, String>>,
+        perPackage: Int = 5,
+        probes: Int = 600,
+    ): Map<String, List<Map<String, Any?>>> {
+        val rootToPackage = HashMap<String, String>()
+        for ((pkg, kindRoots) in roots) for (path in kindRoots.values) rootToPackage[path] = pkg
+        data class Row(val parentId: Long, val name: String, val size: Long)
+        val rows = LinkedHashMap<Long, Row>()
+        val files = LinkedHashSet<Long>()
+        try {
+            db.rawQuery(
+                "SELECT id,parent_id,name,size FROM entry WHERE type=0 AND size>0 " +
+                    "ORDER BY size DESC LIMIT $probes",
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(0)
+                    rows[id] = Row(cursor.getLong(1), cursor.getString(2), cursor.getLong(3))
+                    files.add(id)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("ViewFile/Apps", "largest files query failed", t)
+            return emptyMap()
+        }
+        // 逐层补父行：每层把所有缺的 id 一次取回来（分块避免 SQL 变量上限）。
+        repeat(12) {
+            val missing = rows.values.mapTo(HashSet()) { it.parentId }
+                .filterTo(HashSet()) { it > 0 && it !in rows }
+            if (missing.isEmpty()) return@repeat
+            for (chunk in missing.chunked(200)) {
+                try {
+                    db.rawQuery(
+                        "SELECT id,parent_id,name,size FROM entry WHERE id IN (" +
+                            chunk.joinToString(",") + ")",
+                        null,
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val id = cursor.getLong(0)
+                            rows[id] = Row(cursor.getLong(1), cursor.getString(2), cursor.getLong(3))
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w("ViewFile/Apps", "parent chain query failed", t)
+                    return emptyMap()
+                }
+            }
+        }
+        fun pathOf(id: Long): String? {
+            val parts = ArrayList<String>(12)
+            var cursor = id
+            var hops = 0
+            while (cursor > 0 && hops < 12) {
+                val row = rows[cursor] ?: return null
+                parts.add(row.name)
+                cursor = row.parentId
+                hops++
+            }
+            if (cursor > 0) return null
+            parts.reverse()
+            return "/" + parts.joinToString("/")
+        }
+        val out = HashMap<String, ArrayList<Map<String, Any?>>>()
+        for (id in files) {
+            val row = rows[id] ?: continue
+            val path = pathOf(id) ?: continue
+            val owner = rootToPackage.entries
+                .firstOrNull { path.startsWith("${it.key}/") }?.value ?: continue
+            val bucket = out.getOrPut(owner) { ArrayList() }
+            if (bucket.size >= perPackage) continue
+            bucket.add(mapOf("path" to path, "size" to row.size, "name" to row.name))
+        }
+        return out
+    }
+
     /** VACUUM 压缩主库（串行在 scanExec，避免与写冲突）；pageSize 用于切换页大小 */
     fun vacuumAsync(pageSize: Int?, cb: (Map<String, Any?>) -> Unit) {
         scanExec.execute {

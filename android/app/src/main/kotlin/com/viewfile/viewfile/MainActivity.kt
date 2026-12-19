@@ -106,6 +106,12 @@ class MainActivity : FlutterActivity() {
                             main.post { result.success(info) }
                         }.start()
                     }
+                    "appDataProfiles" -> {
+                        // 只读：内存索引 + 一次只读 SQL，放在 browseExec 上算完再回主线程。
+                        Engine.appDataProfilesAsync { profiles ->
+                            main.post { result.success(profiles) }
+                        }
+                    }
                     "diagnosePath" -> {
                         val path = call.argument<String>("path")
                         if (path.isNullOrBlank()) {

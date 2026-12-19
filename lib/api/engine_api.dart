@@ -44,6 +44,10 @@ class EngineApi {
       Map<String, Object?>.from(
           await _m.invokeMethod('diagnosePath', {'path': path}));
 
+  /// 应用数据画像：按包名汇总三类根（/data/data、Android/data、Android/obb）的占用、
+  /// 私有根下几类子目录的占用，以及每个包最大的几个文件。只读，不触发扫描或同步。
+  Future<Map<String, Object?>> appDataProfiles() async =>
+      Map<String, Object?>.from(await _m.invokeMethod('appDataProfiles'));
   Future<int> ensureIndexLoaded() async =>
       await _m.invokeMethod<int>('ensureIndexLoaded') ?? 0;
 
