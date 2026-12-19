@@ -101,14 +101,24 @@ class DesktopAdb {
   static String _findAdb() {
     final env = Platform.environment;
     final executable = Platform.isWindows ? 'adb.exe' : 'adb';
+    final bundled = _executableDirectory();
     return [
+              // 1. 用户指定（环境变量优先）
               env['VIEWFILE_ADB'],
+              // 2. 随包自带：解压目录下的 adb\ 或 adb\platform-tools\
+              if (bundled != null) _localJoin(_localJoin(bundled, 'adb'), executable),
+              if (bundled != null)
+                _localJoin(_localJoin(_localJoin(bundled, 'adb'), 'platform-tools'), executable),
+              // 3. 系统 PATH 里的 adb
+              ..._pathCandidates(env['PATH'], executable),
+              // 4. Android SDK
               if (env['ANDROID_HOME'] case final sdk?)
                 _localJoin(_localJoin(sdk, 'platform-tools'), executable),
               if (env['ANDROID_SDK_ROOT'] case final sdk?)
                 _localJoin(_localJoin(sdk, 'platform-tools'), executable),
               if (env['LOCALAPPDATA'] case final local?)
                 _localJoin(local, 'Android\\Sdk\\platform-tools\\adb.exe'),
+              // 5. 最后才是历史位置：这个目录任何本机用户都能写入，只当兜底。
               if (Platform.isWindows)
                 '${env['SystemDrive'] ?? 'C:'}\\platform-tools\\adb.exe',
             ]
@@ -116,6 +126,22 @@ class DesktopAdb {
             .where((value) => File(value).existsSync())
             .firstOrNull ??
         executable;
+  }
+
+  /// ViewFile.exe 所在目录，用来找随包自带的 adb。
+  static String? _executableDirectory() {
+    final path = Platform.resolvedExecutable;
+    final index = path.lastIndexOf(Platform.pathSeparator);
+    return index <= 0 ? null : path.substring(0, index);
+  }
+
+  static List<String> _pathCandidates(String? path, String executable) {
+    if (path == null || path.isEmpty) return const [];
+    final separator = Platform.isWindows ? ';' : ':';
+    return [
+      for (final part in path.split(separator))
+        if (part.trim().isNotEmpty) _localJoin(part.trim(), executable),
+    ];
   }
 
   Future<String> run(

@@ -17,11 +17,17 @@ class WatcherProtocolTest {
     }
 
     @Test
-    fun acceptsOnlyCompleteExpectedCoverageWithinCap() {
+    fun acceptsSmallInstallShortfallButNotWholeCoverageLoss() {
         assertTrue(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 12)))
-        assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 11)))
+        assertTrue(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 8)))
+        assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 7)))
+        // 一加上实测：要求 32768 个监听，只能装上 31583 个（inotify 配额被别处占着）。
+        assertTrue(WatcherProtocol.coversExpected(32_768, WatcherProtocol.Ready(32_768, 31_583)))
+        assertFalse(WatcherProtocol.coversExpected(32_768, WatcherProtocol.Ready(32_768, 28_672)))
+        assertFalse(WatcherProtocol.coversExpected(32_768, WatcherProtocol.Ready(32_768, 0)))
         assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(12, 13)))
         assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(11, 11)))
+        assertFalse(WatcherProtocol.coversExpected(12, WatcherProtocol.Ready(11, 12)))
         assertFalse(
             WatcherProtocol.coversExpected(
                 WatcherProtocol.MAX_WATCH + 1,

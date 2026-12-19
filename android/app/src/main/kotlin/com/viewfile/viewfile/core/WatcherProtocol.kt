@@ -18,8 +18,20 @@ internal object WatcherProtocol {
         return Ready(requested, installed)
     }
 
-    fun coversExpected(expected: Int, ready: Ready): Boolean =
-        expected in 0..MAX_WATCH && ready.requested == expected && ready.installed == expected
+    /**
+     * 辅助进程装了 [Ready.installed] 个目录，其中少数可能因为 inotify 配额被别的进程占走、
+     * 或者目录在列举和安装之间消失而装不上。缺口很小时仍接受这份监听：装上的那些目录照样
+     * 有事件，没装上的由周期性的全量发现覆盖。要求逐个目录都装上，会让配额紧张时整份监听
+     * 被丢掉，然后每几十秒重新装一遍三万个监听，既没有事件又白白耗电。
+     */
+    private fun coverageTolerance(expected: Int): Int = maxOf(4, expected / 16)
+
+    fun coversExpected(expected: Int, ready: Ready): Boolean {
+        if (expected !in 0..MAX_WATCH) return false
+        if (ready.requested != expected) return false
+        if (ready.installed <= 0 || ready.installed > expected) return false
+        return expected - ready.installed <= coverageTolerance(expected)
+    }
 
     fun prioritizeDirectories(
         paths: List<String>,
