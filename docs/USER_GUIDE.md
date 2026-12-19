@@ -1,6 +1,6 @@
 # ViewFile 新功能使用指南
 
-适用于 Windows 1.5.3 和 Android 1.1.4。Windows 解压后运行 `ViewFile.exe`。发布包内自带 `adb\`，不必另外安装 Platform Tools；如需用别的 adb，设 `VIEWFILE_ADB` 环境变量指向它的完整路径。连接手机前，在手机上完成 ViewFile 的文件权限授权与索引，再通过 USB 连接并在手机上授权调试。自带的 adb 只是官方 Platform Tools 的一份拷贝，来源见 [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)。
+适用于 Windows 1.5.4 和 Android 1.1.4。Windows 解压后运行 `ViewFile.exe`。电脑上已有 adb 时直接用它，没有时用发布包自带的 `adb\`，都不必另外安装 Platform Tools；要指定别的 adb，设 `VIEWFILE_ADB` 环境变量指向它的完整路径。连接手机前，在手机上完成 ViewFile 的文件权限授权与索引，再通过 USB 连接并在手机上授权调试。自带的 adb 只是官方 Platform Tools 的一份拷贝，来源见 [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)。
 
 ## Windows 文件搜索
 

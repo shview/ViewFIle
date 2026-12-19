@@ -7,7 +7,7 @@ Flutter 桌面端通过 ADB 导入 Android 端已发布的文件索引，再同�
 ## 连接手机
 
 1. 安装支持桌面同步的 Android 版 ViewFile，并在手机上建立索引。
-2. 开启 USB 调试，连接 Windows 并在手机上授权。发布包内自带 `adb\`（`adb.exe` 与两个 `AdbWin*.dll`），不必另外安装 Platform Tools。查找顺序：`VIEWFILE_ADB` 环境变量 → 发布包内的 `adb\`（或 `adb\platform-tools\`）→ 系统 `PATH` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `%LOCALAPPDATA%\Android\Sdk` → `%SystemDrive%\platform-tools\adb.exe`（最后这一处任何本机用户都能写入，只作兜底）。
+2. 开启 USB 调试，连接 Windows 并在手机上授权。电脑上已经有 adb 就用它，没有的话用发布包自带的 `adb\`（`adb.exe` 与两个 `AdbWin*.dll`），不必另外安装 Platform Tools。查找顺序：`VIEWFILE_ADB` 环境变量 → 系统 `PATH` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `%LOCALAPPDATA%\Android\Sdk` → 发布包内的 `adb\`（或 `adb\platform-tools\`）。自带的那份放最后，是因为不同版本的 adb 客户端会互相重启 server，装上 ViewFile 不该影响你已有的工程。
 3. 解压 Windows 包并运行 `ViewFile.exe`。首次连接会打开手机上的 ViewFile。多台设备连接时，在桌面端选择对应设备。
 
 Windows 通过 ADB 本地转发访问授权会话。首次连接时导入完整索引，后续等待 Android 数据库提交并接收增量。Android 应用退到后台期间仍可同步，系统结束 Android 进程后由桌面端尝试恢复连接。文件读写按手机权限执行。

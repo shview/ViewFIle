@@ -101,31 +101,40 @@ class DesktopAdb {
   static String _findAdb() {
     final env = Platform.environment;
     final executable = Platform.isWindows ? 'adb.exe' : 'adb';
-    final bundled = _executableDirectory();
-    return [
-              // 1. 用户指定（环境变量优先）
-              env['VIEWFILE_ADB'],
-              // 2. 随包自带：解压目录下的 adb\ 或 adb\platform-tools\
-              if (bundled != null) _localJoin(_localJoin(bundled, 'adb'), executable),
-              if (bundled != null)
-                _localJoin(_localJoin(_localJoin(bundled, 'adb'), 'platform-tools'), executable),
-              // 3. 系统 PATH 里的 adb
-              ..._pathCandidates(env['PATH'], executable),
-              // 4. Android SDK
-              if (env['ANDROID_HOME'] case final sdk?)
-                _localJoin(_localJoin(sdk, 'platform-tools'), executable),
-              if (env['ANDROID_SDK_ROOT'] case final sdk?)
-                _localJoin(_localJoin(sdk, 'platform-tools'), executable),
-              if (env['LOCALAPPDATA'] case final local?)
-                _localJoin(local, 'Android\\Sdk\\platform-tools\\adb.exe'),
-              // 5. 最后才是历史位置：这个目录任何本机用户都能写入，只当兜底。
-              if (Platform.isWindows)
-                '${env['SystemDrive'] ?? 'C:'}\\platform-tools\\adb.exe',
-            ]
-            .whereType<String>()
-            .where((value) => File(value).existsSync())
-            .firstOrNull ??
+    return adbCandidates(
+          env: env,
+          bundledDirectory: _executableDirectory(),
+          executable: executable,
+        ).where((value) => File(value).existsSync()).firstOrNull ??
         executable;
+  }
+
+  /// adb 的查找顺序。电脑上本来就有 adb（PATH 或 SDK）时优先用它：不同版本的 adb 客户端
+  /// 会互相重启对方的 server，装完 ViewFile 之后别人的工程突然连不上，不值得。
+  /// 随包自带的那份只是兜底，给没装 Platform Tools 的人用。
+  static List<String> adbCandidates({
+    required Map<String, String> env,
+    String? bundledDirectory,
+    String executable = 'adb.exe',
+  }) {
+    return [
+      // 1. 用户指定
+      env['VIEWFILE_ADB'],
+      // 2. 系统 PATH
+      ..._pathCandidates(env['PATH'], executable),
+      // 3. Android SDK
+      if (env['ANDROID_HOME'] case final sdk?)
+        _localJoin(_localJoin(sdk, 'platform-tools'), executable),
+      if (env['ANDROID_SDK_ROOT'] case final sdk?)
+        _localJoin(_localJoin(sdk, 'platform-tools'), executable),
+      if (env['LOCALAPPDATA'] case final local?)
+        _localJoin(local, 'Android\\Sdk\\platform-tools\\adb.exe'),
+      // 4. 随包自带（解压目录下的 adb\ 或 adb\platform-tools\）
+      if (bundledDirectory != null)
+        _localJoin(_localJoin(bundledDirectory, 'adb'), executable),
+      if (bundledDirectory != null)
+        _localJoin(_localJoin(_localJoin(bundledDirectory, 'adb'), 'platform-tools'), executable),
+    ].whereType<String>().where((value) => value.trim().isNotEmpty).toList();
   }
 
   /// ViewFile.exe 所在目录，用来找随包自带的 adb。
