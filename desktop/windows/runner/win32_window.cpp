@@ -2,6 +2,7 @@
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
+#include <windowsx.h>
 
 #include "resource.h"
 
@@ -15,6 +16,28 @@ namespace {
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+
+// The app draws its own title bar: the client area covers the whole window and
+// Flutter paints a caption strip along the top. These numbers must match the
+// Dart side (`_captionHeight`, `_captionButtonWidth * 3` in lib/main.dart):
+//   * the strip is handed to the system as HTCAPTION, so dragging, double-click
+//     to maximize and Aero Snap keep working without any Dart gesture code;
+//   * the window buttons live inside the strip, so that strip of the top-right
+//     corner stays HTCLIENT and Flutter receives the clicks.
+// Both are logical (96 dpi) pixels and scaled for the window's DPI below.
+constexpr int kCaptionHeightDips = 40;
+constexpr int kCaptionButtonsWidthDips = 138;  // 3 × 46
+
+// Thickness of the invisible resize border that replaces the removed frame.
+int ResizeFrame(HWND window) {
+  const UINT dpi = GetDpiForWindow(window);
+  return GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+         GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+}
+
+int ScaledDips(HWND window, int dips) {
+  return MulDiv(dips, static_cast<int>(GetDpiForWindow(window)), 96);
+}
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
@@ -205,6 +228,72 @@ Win32Window::MessageHandler(HWND hwnd,
                    rect.bottom - rect.top, TRUE);
       }
       return 0;
+    }
+
+    case WM_NCCALCSIZE: {
+      if (wparam != TRUE) {
+        break;
+      }
+      // Hand the whole window to the client area: there is no native caption
+      // any more, the app paints one. The frame is left to DWM for shadows.
+      NCCALCSIZE_PARAMS* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+      if (IsZoomed(hwnd)) {
+        // A maximized window would otherwise cover the taskbar; keep the frame
+        // thickness as padding, exactly like a native maximized window.
+        const int frame = ResizeFrame(hwnd);
+        params->rgrc[0].left += frame;
+        params->rgrc[0].right -= frame;
+        params->rgrc[0].top += frame;
+        params->rgrc[0].bottom -= frame;
+      }
+      return 0;
+    }
+
+    case WM_GETMINMAXINFO: {
+      // Keep the layout from collapsing: the sidebar turns into a rail below
+      // 900 dips, so this still leaves room for the compact layout.
+      MINMAXINFO* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      info->ptMinTrackSize.x = ScaledDips(hwnd, 640);
+      info->ptMinTrackSize.y = ScaledDips(hwnd, 480);
+      return 0;
+    }
+
+    case WM_NCHITTEST: {
+      const LRESULT default_hit = DefWindowProc(hwnd, message, wparam, lparam);
+      if (default_hit != HTCLIENT) {
+        return default_hit;
+      }
+      POINT screen_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      RECT bounds;
+      GetWindowRect(hwnd, &bounds);
+      RECT client;
+      GetClientRect(hwnd, &client);
+      const int x = screen_point.x - bounds.left;
+      const int y = screen_point.y - bounds.top;
+      if (!IsZoomed(hwnd)) {
+        const int frame = ResizeFrame(hwnd);
+        const bool left = x < frame;
+        const bool right = x >= client.right - frame;
+        const bool top = y < frame;
+        const bool bottom = y >= client.bottom - frame;
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+      }
+      const int caption = ScaledDips(hwnd, kCaptionHeightDips);
+      if (y >= 0 && y < caption) {
+        if (x >= client.right - ScaledDips(hwnd, kCaptionButtonsWidthDips)) {
+          // The app paints and handles minimize / maximize / close here.
+          return HTCLIENT;
+        }
+        return HTCAPTION;
+      }
+      return HTCLIENT;
     }
 
     case WM_ACTIVATE:

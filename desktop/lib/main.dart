@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:file_selector/file_selector.dart';
@@ -9,6 +9,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'core/desktop_control.dart';
 import 'core/viewfile_core.dart';
+import 'core/window_chrome.dart';
 import 'ui/design.dart';
 import 'ui/kit.dart';
 import 'ui/file_workspace.dart';
@@ -155,6 +156,10 @@ class _DesktopHomeState extends State<_DesktopHome> {
   bool _holdAutoConnect = false;
   bool _showingQuickActions = false;
   bool? _compactSidebar;
+
+  /// 窗口当前是否最大化。标题条上的按钮图标跟着它换，来源是原生 runner
+  /// 在 WM_SIZE 时推过来的 `stateChanged`。
+  bool _maximized = false;
   int _workspace = 1;
   int _folder = 0;
   String _folderPath = '/';
@@ -196,6 +201,8 @@ class _DesktopHomeState extends State<_DesktopHome> {
     _adb = widget.adb ?? DesktopAdb();
     _sync = DesktopSync(_adb);
     _lifecycle = AppLifecycleListener(onExitRequested: _onExitRequested);
+    WindowChrome.setStateListener(_onWindowStateChanged);
+    unawaited(_readWindowState());
     if (widget.controlEnabled) {
       _control =
           DesktopControlServer.start(
@@ -215,9 +222,21 @@ class _DesktopHomeState extends State<_DesktopHome> {
 
   @override
   void dispose() {
+    WindowChrome.setStateListener(null);
     _lifecycle.dispose();
     unawaited(_shutDown());
     super.dispose();
+  }
+
+  void _onWindowStateChanged(bool maximized) {
+    if (!mounted || _maximized == maximized) return;
+    setState(() => _maximized = maximized);
+  }
+
+  /// 启动时问一次当前状态：窗口可能是从命令行最大化打开的。
+  Future<void> _readWindowState() async {
+    final maximized = await WindowChrome.isMaximized();
+    if (mounted) _onWindowStateChanged(maximized);
   }
 
   Future<AppExitResponse> _onExitRequested() async {
@@ -1042,89 +1061,111 @@ class _DesktopHomeState extends State<_DesktopHome> {
                 final canExpand = limits.maxWidth >= 720;
                 final compact =
                     !canExpand || (_compactSidebar ?? limits.maxWidth < 900);
-                return Row(
+                return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _sidebar(c, compact, canExpand),
+                    _captionBar(c, compact),
                     Expanded(
-                      child: Column(
+                      child: Row(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (_detail != null && !_online) _detailBanner(c),
+                          _sidebar(c, compact, canExpand),
                           Expanded(
-                            child: IndexedStack(
-                              index: activeView,
-                              sizing: StackFit.expand,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                TickerMode(
-                                  enabled: activeView == 0,
-                                  child: active == null
-                                      ? _noData()
-                                      : SpaceWorkspace(
-                                          index: active,
-                                          epoch: _source,
-                                          revision: revision,
-                                          initialFolder: _spaceFolder,
-                                          enabled: activeView == 0,
-                                          onBrowse: (folder) =>
-                                              _showFolder(folder, workspace: 1),
-                                        ),
-                                ),
-                                TickerMode(
-                                  enabled: activeView == 1,
-                                  child: active == null
-                                      ? _noData()
-                                      : FileWorkspace(
-                                          key: _fileWorkspace,
-                                          index: active,
-                                          source: _source,
-                                          revision: revision,
-                                          folder: _folder,
-                                          adb: _adb,
-                                          device: _entryActions,
-                                          locationSerial: _locationSerial,
-                                          onPinnedPathsChanged: (paths) =>
-                                              _setPinnedPaths(
-                                                locationScope,
-                                                paths,
+                                if (_detail != null && !_online)
+                                  _detailBanner(c),
+                                Expanded(
+                                  child: IndexedStack(
+                                    index: activeView,
+                                    sizing: StackFit.expand,
+                                    children: [
+                                      TickerMode(
+                                        enabled: activeView == 0,
+                                        child: active == null
+                                            ? _noData()
+                                            : SpaceWorkspace(
+                                                index: active,
+                                                epoch: _source,
+                                                revision: revision,
+                                                initialFolder: _spaceFolder,
+                                                enabled: activeView == 0,
+                                                onBrowse: (folder) =>
+                                                    _showFolder(
+                                                      folder,
+                                                      workspace: 1,
+                                                    ),
                                               ),
-                                          requestedPinnedPath:
-                                              _requestedPinnedSource == _source
-                                              ? _requestedPinnedPath
-                                              : null,
-                                          pinnedPathRequest: _pinnedPathRequest,
-                                          store: _store,
-                                          enabled: activeView == 1,
-                                          onFolderChanged: (folder) => setState(
-                                            () => _setBrowseFolder(folder),
-                                          ),
-                                          onSpace: (folder) =>
-                                              _showFolder(folder, workspace: 0),
-                                          onChanged: () => unawaited(_cycle()),
+                                      ),
+                                      TickerMode(
+                                        enabled: activeView == 1,
+                                        child: active == null
+                                            ? _noData()
+                                            : FileWorkspace(
+                                                key: _fileWorkspace,
+                                                index: active,
+                                                source: _source,
+                                                revision: revision,
+                                                folder: _folder,
+                                                adb: _adb,
+                                                device: _entryActions,
+                                                locationSerial: _locationSerial,
+                                                onPinnedPathsChanged: (paths) =>
+                                                    _setPinnedPaths(
+                                                      locationScope,
+                                                      paths,
+                                                    ),
+                                                requestedPinnedPath:
+                                                    _requestedPinnedSource ==
+                                                        _source
+                                                    ? _requestedPinnedPath
+                                                    : null,
+                                                pinnedPathRequest:
+                                                    _pinnedPathRequest,
+                                                store: _store,
+                                                enabled: activeView == 1,
+                                                onFolderChanged: (folder) =>
+                                                    setState(
+                                                      () => _setBrowseFolder(
+                                                        folder,
+                                                      ),
+                                                    ),
+                                                onSpace: (folder) =>
+                                                    _showFolder(
+                                                      folder,
+                                                      workspace: 0,
+                                                    ),
+                                                onChanged: () =>
+                                                    unawaited(_cycle()),
+                                              ),
+                                      ),
+                                      TickerMode(
+                                        enabled: activeView == 2,
+                                        child: SnapshotWorkspace(
+                                          history: _history,
+                                          live: _currentForCompare(),
+                                          activePath:
+                                              activeSnapshot?.summary.path,
+                                          loading: _saving,
+                                          onOpen: _openSnapshot,
+                                          onSave: _liveIndex == null
+                                              ? null
+                                              : _saveSnapshot,
+                                          onImport: _importSnapshot,
+                                          onLive: _liveIndex == null
+                                              ? null
+                                              : _showLive,
+                                          openSnapshot: _store.open,
                                         ),
-                                ),
-                                TickerMode(
-                                  enabled: activeView == 2,
-                                  child: SnapshotWorkspace(
-                                    history: _history,
-                                    live: _currentForCompare(),
-                                    activePath: activeSnapshot?.summary.path,
-                                    loading: _saving,
-                                    onOpen: _openSnapshot,
-                                    onSave: _liveIndex == null
-                                        ? null
-                                        : _saveSnapshot,
-                                    onImport: _importSnapshot,
-                                    onLive: _liveIndex == null
-                                        ? null
-                                        : _showLive,
-                                    openSnapshot: _store.open,
+                                      ),
+                                    ],
                                   ),
                                 ),
+                                _statusBar(c, activeSnapshot, active),
                               ],
                             ),
                           ),
-                          _statusBar(c, activeSnapshot, active),
                         ],
                       ),
                     ),
@@ -1175,6 +1216,16 @@ class _DesktopHomeState extends State<_DesktopHome> {
   static const _sidebarWidth = 224.0;
   static const _railWidth = 56.0;
 
+  /// 自绘标题条的高度（逻辑像素）。必须与 `windows/runner/win32_window.cpp`
+  /// 里的 `kCaptionHeightDips` 一致：那边按这个高度把顶部条带交给 HTCAPTION。
+  static const _captionHeight = 40.0;
+
+  /// 窗口按钮的宽度：3 × 46 = 138。同样必须与 `win32_window.cpp` 的
+  /// `kCaptionButtonsWidthDips` 一致：那边把右侧这一块留成 HTCLIENT，
+  /// 否则点击会被当成标题栏的拖动，按钮就按不动了。
+  static const _captionButtonWidth = 46.0;
+  static const _captionButtonsWidth = _captionButtonWidth * 3;
+
   static const _areas = [
     (1, Icons.search_rounded, Icons.search_rounded, '文件搜索'),
     (0, Icons.bar_chart_outlined, Icons.bar_chart_rounded, '空间分析'),
@@ -1187,6 +1238,87 @@ class _DesktopHomeState extends State<_DesktopHome> {
     (ThemeMode.dark, Icons.dark_mode_outlined, '外观：深色'),
   ];
 
+  /// 自绘标题条：左侧与侧栏同宽同色，所以侧栏的颜色一路顶到窗口最上沿；
+  /// 中间留空，拖动和双击最大化由系统按标题栏处理；右侧是三个窗口按钮。
+  Widget _captionBar(WorkspaceColors c, bool compact) {
+    final rail = compact ? _railWidth : _sidebarWidth;
+    final line = Border(bottom: BorderSide(color: c.line));
+    return Container(
+      key: const ValueKey('window-caption'),
+      height: _captionHeight,
+      color: c.chrome,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            width: rail,
+            padding: EdgeInsets.only(
+              left: compact ? 0 : 14,
+              right: compact ? 0 : 10,
+            ),
+            alignment: compact ? Alignment.center : Alignment.centerLeft,
+            // 只在右边画分隔线：底部那条留给内容区，侧栏这边要连着往下走。
+            decoration: BoxDecoration(
+              border: Border(right: BorderSide(color: c.line)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const _AppMark(),
+                if (!compact) ...[
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      'ViewFile',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: VfText.title(c.ink),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          // 空白的拖动区：不打手势，交给系统（HTCAPTION）处理拖动、双击
+          // 最大化和 Aero Snap。
+          Expanded(
+            child: Container(decoration: BoxDecoration(border: line)),
+          ),
+          Container(
+            width: _captionButtonsWidth,
+            decoration: BoxDecoration(border: line),
+            child: Row(
+              children: [
+                _CaptionButton(
+                  tooltip: '最小化',
+                  icon: Icons.remove_rounded,
+                  iconSize: 13,
+                  width: _captionButtonWidth,
+                  onPressed: () => unawaited(WindowChrome.minimize()),
+                ),
+                _CaptionButton(
+                  tooltip: _maximized ? '还原' : '最大化',
+                  icon: _maximized ? Icons.filter_none : Icons.crop_square,
+                  iconSize: _maximized ? 12 : 13,
+                  width: _captionButtonWidth,
+                  onPressed: () => unawaited(WindowChrome.toggleMaximize()),
+                ),
+                _CaptionButton(
+                  tooltip: '关闭',
+                  icon: Icons.close_rounded,
+                  iconSize: 14,
+                  width: _captionButtonWidth,
+                  danger: true,
+                  onPressed: () => unawaited(WindowChrome.close()),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _sidebar(WorkspaceColors c, bool compact, bool canExpand) {
     final paths = _activeIndex != null && _pinnedScope == _locationScope
         ? _pinnedPaths
@@ -1198,52 +1330,22 @@ class _DesktopHomeState extends State<_DesktopHome> {
         color: c.chrome,
         border: Border(right: BorderSide(color: c.line)),
       ),
-      padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+      padding: EdgeInsets.fromLTRB(8, compact ? 8 : 6, 8, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(
-            height: 32,
-            child: Row(
-              children: [
-                Expanded(
-                  child: Align(
-                    alignment: compact
-                        ? Alignment.center
-                        : Alignment.centerLeft,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const _AppMark(),
-                        if (!compact) ...[
-                          const SizedBox(width: 10),
-                          Text('ViewFile', style: VfText.title(c.ink)),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-                if (!compact && canExpand)
-                  VfIconButton(
-                    icon: Icons.view_sidebar_outlined,
-                    tooltip: '折叠侧栏',
-                    onPressed: () => setState(() => _compactSidebar = true),
-                  ),
-              ],
-            ),
-          ),
-          if (compact && canExpand) ...[
-            const SizedBox(height: 6),
-            Center(
+          // 应用标记和名称已经画在标题条左侧，这里只留折叠 / 展开这一个入口。
+          if (canExpand)
+            Align(
+              alignment: compact ? Alignment.center : Alignment.centerRight,
               child: VfIconButton(
                 icon: Icons.view_sidebar_outlined,
                 size: 36,
-                tooltip: '展开侧栏',
-                onPressed: () => setState(() => _compactSidebar = false),
+                tooltip: compact ? '展开侧栏' : '折叠侧栏',
+                onPressed: () => setState(() => _compactSidebar = !compact),
               ),
             ),
-          ],
-          const SizedBox(height: 10),
+          SizedBox(height: compact ? 8 : 10),
           _quickActionsEntry(c, compact),
           const SizedBox(height: 8),
           Expanded(
@@ -1568,6 +1670,90 @@ class _AppMark extends StatelessWidget {
         borderRadius: BorderRadius.circular(6),
       ),
       child: Icon(Icons.folder_open_rounded, size: 14, color: c.onInteractive),
+    );
+  }
+}
+
+/// 标题条上的一个窗口按钮：46 宽、撑满 40 高，悬停和按下各给一层反馈。
+///
+/// 关闭按钮悬停时用 danger 色填充，跟 Windows 自己的关窗按钮一个约定；
+/// 其余两个用中性的 hover / selection，不引入 Material 的按钮外观。
+class _CaptionButton extends StatefulWidget {
+  const _CaptionButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+    required this.width,
+    this.iconSize = 13,
+    this.danger = false,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onPressed;
+  final double width;
+  final double iconSize;
+  final bool danger;
+
+  @override
+  State<_CaptionButton> createState() => _CaptionButtonState();
+}
+
+class _CaptionButtonState extends State<_CaptionButton> {
+  bool _hovering = false;
+  bool _pressing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = WorkspaceColors.of(context);
+    final Color background;
+    final Color foreground;
+    if (widget.danger) {
+      background = _pressing
+          ? Color.alphaBlend(const Color(0x22000000), c.danger)
+          : _hovering
+          ? c.danger
+          : Colors.transparent;
+      foreground = _hovering || _pressing ? c.onInverse : c.secondary;
+    } else {
+      background = _pressing
+          ? c.selectionStrong
+          : _hovering
+          ? c.hover
+          : Colors.transparent;
+      foreground = _hovering ? c.ink : c.secondary;
+    }
+    return MouseRegion(
+      cursor: SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() {
+        _hovering = false;
+        _pressing = false;
+      }),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _pressing = true),
+        onTapUp: (_) => setState(() => _pressing = false),
+        onTapCancel: () => setState(() => _pressing = false),
+        onTap: widget.onPressed,
+        child: Tooltip(
+          message: widget.tooltip,
+          waitDuration: const Duration(milliseconds: 400),
+          child: SizedBox(
+            width: widget.width,
+            height: double.infinity,
+            child: Container(
+              color: background,
+              alignment: Alignment.center,
+              child: Icon(
+                widget.icon,
+                size: widget.iconSize,
+                color: foreground,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

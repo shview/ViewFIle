@@ -1,6 +1,6 @@
-# ViewFile 新功能使用指南
+﻿# ViewFile 新功能使用指南
 
-适用于 Windows 1.5.4 和 Android 1.1.4。Windows 解压后运行 `ViewFile.exe`。电脑上已有 adb 时直接用它，没有时用发布包自带的 `adb\`，都不必另外安装 Platform Tools；要指定别的 adb，设 `VIEWFILE_ADB` 环境变量指向它的完整路径。连接手机前，在手机上完成 ViewFile 的文件权限授权与索引，再通过 USB 连接并在手机上授权调试。自带的 adb 只是官方 Platform Tools 的一份拷贝，来源见 [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)。
+适用于 Windows 1.5.5 和 Android 1.1.5。Windows 解压后运行 `ViewFile.exe`。电脑上已有 adb 时直接用它，没有时用发布包自带的 `adb\`，都不必另外安装 Platform Tools；要指定别的 adb，设 `VIEWFILE_ADB` 环境变量指向它的完整路径。连接手机前，在手机上完成 ViewFile 的文件权限授权与索引，再通过 USB 连接并在手机上授权调试。自带的 adb 只是官方 Platform Tools 的一份拷贝，来源见 [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)。
 
 ## Windows 文件搜索
 
@@ -12,6 +12,7 @@
 | 固定目录 | 随时回到高频目录 | 打开目录，在「固定目录」菜单选择「固定当前目录」。此后从左侧固定目录或该菜单进入。再次选择「取消固定当前目录」可移除。 |
 | 详情窗格 | 查看所选条目的完整信息 | 点击工具栏的「详情窗格」按钮，打开或收起右侧面板。 |
 | 结果菜单 | 从命中的文件快速进入下一步 | 右键结果，或选中后按 `Shift+F10`。可打开所在目录、复制路径、分析空间或缩小搜索范围。`Ctrl+Enter` 打开所在目录，`Ctrl+Shift+C` 复制路径。 |
+| 窗口标题条 | 拖动窗口、最大化与还原、关闭都在标题条上 | 顶部标题条中间空白处按住拖动（双击最大化/还原），右侧三个按钮分别是最小化、最大化/还原、关闭；窗口四边四角可拖动改变大小。 |
 | 快捷操作 | 用一个入口切换工作区或执行常用动作 | 按 `Ctrl+K`，也可点击左侧栏的「快捷操作」。输入“快照”“刷新”或“深色”等关键词，用 `↑`、`↓` 选择，按 `Enter` 执行。 |
 
 路径导航使用当前手机索引或已打开的快照。固定目录按手机保存，同一台手机的快照可使用相同的固定项。目录历史用于当前 Windows 运行会话。

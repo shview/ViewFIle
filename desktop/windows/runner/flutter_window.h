@@ -36,6 +36,13 @@ class FlutterWindow : public Win32Window {
 
   std::optional<TitleBarTheme> title_bar_theme_;
 
+  // Whether the window is currently maximized, mirrored to the app so its
+  // caption bar can swap the maximize glyph for a restore one.
+  bool maximized_ = false;
+
+  // Pushes the current maximize / restore state to the app.
+  void NotifyWindowState();
+
   // "viewfile/window": lets the app match the title bar to its own theme.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
