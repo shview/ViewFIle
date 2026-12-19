@@ -25,7 +25,7 @@ internal object DesktopCompanion {
     private const val IDLE_MS = 30_000L
     private const val RESPONSE_MS = 120_000L
     private const val MAX_PENDING = 8
-    private val tokenPattern = Regex("[0-9a-fA-F]{32}")
+    private val tokenPattern = PAIR_TOKEN_PATTERN
     private val pending = LinkedHashMap<String, Long>()
     private var activeToken: String? = null
     private var server: LocalServerSocket? = null
@@ -36,6 +36,10 @@ internal object DesktopCompanion {
     }.apply { removeOnCancelPolicy = true }
     private val worker = ThreadPoolExecutor(0, 1, 20, TimeUnit.SECONDS,
         SynchronousQueue(), { task -> daemon(task, "vf-desktop-client") })
+
+    /** 当前生效中的配对令牌（未配对时为 null）。 */
+    @Synchronized
+    fun pairedToken(): String? = activeToken
 
     @Synchronized
     fun arm(token: String) {

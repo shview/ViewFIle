@@ -33,7 +33,7 @@ class _SnapshotStore extends _Store {
   Future<List<DesktopSnapshotSummary>> list() async => [snapshot.summary];
 
   @override
-  Future<DesktopSnapshot> open(String path) async => snapshot;
+  Future<DesktopSnapshot> open(String path, {SnapshotCancellation? cancellation}) async => snapshot;
 }
 
 class _Adb extends DesktopAdb {

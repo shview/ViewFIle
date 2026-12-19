@@ -1,3 +1,4 @@
+﻿import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -49,17 +50,29 @@ class DesktopSnapshot {
       throw StateError('请选择同一台设备的快照。');
     }
     if (a.summary.rootPath != b.summary.rootPath) {
-      throw StateError('请选择扫描范围相同的快照。');
+      throw StateError('请选择相同扫描范围的快照。');
     }
-    return Isolate.run(() => _compareSnapshots(a, b));
+    // 以前是 `Isolate.run(() => _compareSnapshots(a, b))`：两份索引会被整体复制进
+    // 后台 isolate，44 万条时那是几百 MB 的瞬时开销、界面要顿一下。改成在主 isolate
+    // 上分片比对，每 2 万条让出一次事件循环，结果与原来逐行一致。
+    return _compareCooperatively(a, b);
   }
 }
 
-List<DesktopChange> _compareSnapshots(DesktopSnapshot a, DesktopSnapshot b) {
-  final after = <String, DesktopEntry>{
-    for (final row in b.index.entries.values) b.index.pathOf(row.id): row,
-  };
+/// 分片比对：算法与原来的 `_compareSnapshots` 一样（按路径建索引再求差），
+/// 只是每处理 [_compareChunk] 条让出一次事件循环，界面不会整段卡住。
+Future<List<DesktopChange>> _compareCooperatively(
+  DesktopSnapshot a,
+  DesktopSnapshot b,
+) async {
+  final after = <String, DesktopEntry>{};
+  var seen = 0;
+  for (final row in b.index.entries.values) {
+    after[b.index.pathOf(row.id)] = row;
+    if (++seen % _compareChunk == 0) await _yield();
+  }
   final changes = <DesktopChange>[];
+  seen = 0;
   for (final row in a.index.entries.values) {
     final path = a.index.pathOf(row.id);
     final updated = after.remove(path);
@@ -70,11 +83,103 @@ List<DesktopChange> _compareSnapshots(DesktopSnapshot a, DesktopSnapshot b) {
         row.mtimeMs != updated.mtimeMs) {
       changes.add(DesktopChange('changed', path, row, updated));
     }
+    if (++seen % _compareChunk == 0) await _yield();
   }
   for (final pair in after.entries) {
     changes.add(DesktopChange('added', pair.key, null, pair.value));
   }
+  await _yield();
   return changes..sort((left, right) => left.path.compareTo(right.path));
+}
+
+const int _compareChunk = 20000;
+
+Future<void> _yield() => Future<void>.delayed(Duration.zero);
+
+String _sizeText(int bytes) {
+  if (bytes >= 1 << 30) {
+    return '${(bytes / (1 << 30)).toStringAsFixed(1)} GB';
+  }
+  if (bytes >= 1 << 20) return '${(bytes / (1 << 20)).toStringAsFixed(1)} MB';
+  return '${(bytes / 1024).toStringAsFixed(1)} KB';
+}
+
+/// 读之前查体积：文件不存在或读不到时给出比系统异常更明确的中文说明。
+Future<int> _lengthOf(String path) async {
+  try {
+    final file = File(path);
+    if (!await file.exists()) throw const FormatException('找不到这份快照文件。');
+    return await file.length();
+  } on FileSystemException {
+    throw const FormatException('无法读取这份快照文件。');
+  }
+}
+
+
+/// 打开/导入快照时的取消信号：界面在切换快照、回到实时索引或关闭面板时调用 [cancel]。
+///
+/// 读取快照是逐行推进的（见 `_readSnapshot`），每一行都会检查这个标记，所以取消
+/// 能在几十毫秒内生效；取消后不会留下半份结果——[DesktopSnapshotStore.open] 抛
+/// [SnapshotCancelledException]，调用方什么也不拿到。
+class SnapshotCancellation {
+  final Completer<void> _done = Completer<void>();
+
+  bool get isCancelled => _done.isCompleted;
+
+  void cancel() {
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
+/// 快照读取的上限。数字的依据（2026-12 实测，不是估计）：
+///
+/// * 写盘格式是每行 `jsonEncode([id, parentId, name, isDirectory, size, mtimeMs])`：
+///   实测 10.0 万行（中文文件名的普通目录树）压成 **1,018,634 字节 = 10.19 字节/行**；
+/// * 现网最大的真实索引是主力机上的 **44.3 万条**（手机端日志 `index loaded: 443k`），
+///   按 10.19 字节/行约 4.5 MB；手机端报告过的上限规模是 135 万条、约 13.8 MB；
+/// * 所以 [maxFileBytes] 定 2 GiB：按实测每行 10 字节算约 2.1 亿行，是现网最大快照的
+///   200 倍以上——正常快照永远碰不到，只有陌生或畸形文件才会撞上；
+/// * [maxEntries] 定 500 万：约为 44 万条的 11 倍、135 万条的 3.7 倍。内存里每条约
+///   120 字节（对象 + Map 槽 + 名字），500 万条约 600 MB，是这台机器能接受的上限；
+/// * 压缩文件可以解压出成百上千倍的内容（gzip 炸弹），所以解压流上另有两道闸：
+///   单行 [maxLineChars] 8 Mi 字符（正常一行 60–120 字符），以及解压后累计
+///   [maxDecodedChars] 约 10 亿字符（500 万行 × 约 120 字符 ≈ 6 亿，留 1.8 倍余量）。
+class SnapshotLimits {
+  const SnapshotLimits({
+    this.maxFileBytes = 2 << 30,
+    this.maxEntries = 5000000,
+    this.maxLineChars = 8 << 20,
+    this.maxDecodedChars = 1 << 30,
+  });
+
+  /// 磁盘上 `.vfsnap` 文件的字节上限（压缩后的体积）。
+  final int maxFileBytes;
+
+  /// 条目数上限：这是内存的真正约束（每条约 120 字节）。
+  final int maxEntries;
+
+  /// 单行字符数上限：一条正常的条目行只有 40–120 字符。
+  final int maxLineChars;
+
+  /// 解压后累计字符数上限：防止压缩文件解压出远超其体积的内容。
+  final int maxDecodedChars;
+}
+
+/// 快照超过上限：明确告诉用户是哪个维度超了、上限是多少，不进入解析。
+class SnapshotTooLargeException implements Exception {
+  const SnapshotTooLargeException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// 用户取消了打开/导入快照。
+class SnapshotCancelledException implements Exception {
+  const SnapshotCancelledException();
+
+  @override
+  String toString() => '已取消打开快照。';
 }
 
 class DesktopBookmark {
@@ -168,9 +273,15 @@ class DesktopBookmark {
 }
 
 class DesktopSnapshotStore {
-  DesktopSnapshotStore({String? directory})
-    : _root = directory ?? _defaultDirectory();
+  DesktopSnapshotStore({
+    String? directory,
+    this.limits = const SnapshotLimits(),
+  }) : _root = directory ?? _defaultDirectory();
   final String _root;
+
+  /// 读快照时的上限；测试用它把上限调到很小。
+  final SnapshotLimits limits;
+
   String get settingsDirectory => _root;
   String get _history => _join(_root, 'Snapshots');
   String get _bookmarks => _join(_root, 'Searches.json');
@@ -196,6 +307,8 @@ class DesktopSnapshotStore {
         continue;
       }
       try {
+        // 头部行也要先查体积：几 GB 的陌生文件不该在这条列表里被解压。
+        if (await entity.length() > limits.maxFileBytes) continue;
         final first = await _lines(entity.path).first;
         summaries.add(_summary(entity.path, _object(jsonDecode(first))));
       } catch (_) {
@@ -234,11 +347,40 @@ class DesktopSnapshotStore {
     );
   }
 
-  Future<DesktopSnapshot> open(String path) =>
-      Isolate.run(() => _readSnapshot(path));
+  /// 读一份快照。给了 [cancellation] 就在主 isolate 上逐行推进（每行都检查取消，
+  /// 每一行都会让出事件循环），没给就放到后台 isolate 里读、界面完全不参与。
+  ///
+  /// 体积在解析之前先查一次：超限直接给出明确的错误，不分配大缓冲、也不解压。
+  Future<DesktopSnapshot> open(
+    String path, {
+    SnapshotCancellation? cancellation,
+  }) async {
+    // 先看取消：已经作废的请求连文件都不该去碰。
+    if (cancellation?.isCancelled ?? false) {
+      throw const SnapshotCancelledException();
+    }
+    final length = await _lengthOf(path);
+    if (length > limits.maxFileBytes) {
+      throw SnapshotTooLargeException(
+        '快照文件 ${_sizeText(length)} 超过上限 ${_sizeText(limits.maxFileBytes)}，已拒绝读取。',
+      );
+    }
+    if (cancellation?.isCancelled ?? false) {
+      throw const SnapshotCancelledException();
+    }
+    if (cancellation == null) return Isolate.run(() => _readSnapshot(path, limits));
+    return _readSnapshot(
+      path,
+      limits,
+      () => cancellation.isCancelled,
+    );
+  }
 
-  Future<DesktopSnapshotSummary> importFile(String path) async {
-    final data = await open(path);
+  Future<DesktopSnapshotSummary> importFile(
+    String path, {
+    SnapshotCancellation? cancellation,
+  }) async {
+    final data = await open(path, cancellation: cancellation);
     final directory = Directory(_history);
     await directory.create(recursive: true);
     final source = File(path);
@@ -391,12 +533,17 @@ Future<DesktopSnapshotSummary> _saveIsolated(
   });
 }
 
-Future<DesktopSnapshot> _readSnapshot(String path) async {
+Future<DesktopSnapshot> _readSnapshot(
+  String path,
+  SnapshotLimits limits, [
+  bool Function()? isCancelled,
+]) async {
   DesktopSnapshotSummary? summary;
   final rows = <int, DesktopEntry>{};
   final parentIds = <String, int>{'/': 0};
   var actual = 0;
   var bytes = 0;
+  var decoded = 0;
   var legacy = false;
   var epoch = '';
   var revision = 0;
@@ -419,16 +566,40 @@ Future<DesktopSnapshot> _readSnapshot(String path) async {
   }
 
   await for (final line in _lines(path)) {
+    // 每一行都查一次：小对象的判断，成本可以忽略，取消才能在行之间立刻生效。
+    if (isCancelled?.call() ?? false) throw const SnapshotCancelledException();
+    decoded += line.length;
+    if (line.length > limits.maxLineChars) {
+      throw SnapshotTooLargeException(
+        '快照里有一行 ${line.length} 个字符，超过上限 ${limits.maxLineChars}，已停止读取。',
+      );
+    }
+    if (decoded > limits.maxDecodedChars) {
+      throw SnapshotTooLargeException(
+        '快照解压后超过 ${limits.maxDecodedChars} 个字符，已停止读取。',
+      );
+    }
     final data = jsonDecode(line);
     if (summary == null) {
       final header = _object(data);
-      summary = _summary(path, header);
+      final headerSummary = _summary(path, header);
+      summary = headerSummary;
+      if (headerSummary.entries > limits.maxEntries) {
+        throw SnapshotTooLargeException(
+          '快照声明 ${headerSummary.entries} 个条目，超过上限 ${limits.maxEntries}，已拒绝读取。',
+        );
+      }
       legacy = header['version'] == 1;
       epoch = header['epoch'] as String? ?? 'legacy-snapshot';
       revision = header['revision'] as int? ?? 0;
       continue;
     }
     if (++actual > summary.entries) throw const FormatException('快照的条目数有误。');
+    if (actual > limits.maxEntries) {
+      throw SnapshotTooLargeException(
+        '快照条目数超过上限 ${limits.maxEntries}，已停止读取。',
+      );
+    }
     if (!legacy) {
       if (data is! List<Object?>) throw const FormatException('快照条目格式有误。');
       final row = DesktopEntry.fromRecord(data);

@@ -13,7 +13,7 @@ class _Store extends DesktopSnapshotStore {
   @override
   Future<List<DesktopSnapshotSummary>> list() async => [snapshot.summary];
   @override
-  Future<DesktopSnapshot> open(String path) async => snapshot;
+  Future<DesktopSnapshot> open(String path, {SnapshotCancellation? cancellation}) async => snapshot;
   @override
   Future<List<DesktopBookmark>> loadBookmarks() async => [];
   @override

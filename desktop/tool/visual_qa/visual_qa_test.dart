@@ -32,7 +32,7 @@ class _Store extends DesktopSnapshotStore {
       snapshot == null ? [] : [snapshot!.summary];
 
   @override
-  Future<DesktopSnapshot> open(String path) async => snapshot!;
+  Future<DesktopSnapshot> open(String path, {SnapshotCancellation? cancellation}) async => snapshot!;
 
   @override
   Future<List<DesktopBookmark>> loadBookmarks() async => const [

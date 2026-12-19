@@ -13,6 +13,7 @@ import android.util.Log
 import com.viewfile.viewfile.core.BatchRename
 import com.viewfile.viewfile.core.DesktopCompanion
 import com.viewfile.viewfile.core.Engine
+import com.viewfile.viewfile.core.shouldAdoptPairToken
 import com.viewfile.viewfile.core.FileOps
 import com.viewfile.viewfile.core.Fs
 import com.viewfile.viewfile.core.IndexScope
@@ -37,14 +38,14 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val desktopToken = takeDesktopToken(intent)
         super.onCreate(savedInstanceState)
-        if (desktopToken != null) DesktopCompanion.arm(desktopToken)
+        adoptDesktopToken(desktopToken)
     }
 
     override fun onNewIntent(intent: Intent) {
         val desktopToken = takeDesktopToken(intent)
         super.onNewIntent(intent)
         setIntent(intent)
-        if (desktopToken != null) DesktopCompanion.arm(desktopToken)
+        adoptDesktopToken(desktopToken)
     }
 
     private fun takeDesktopToken(intent: Intent?): String? {
@@ -52,6 +53,20 @@ class MainActivity : FlutterActivity() {
         val token = runCatching { intent.getStringExtra(DesktopCompanion.TOKEN_EXTRA) }.getOrNull()
         intent.removeExtra(DesktopCompanion.TOKEN_EXTRA)
         return token
+    }
+
+    /**
+     * 首次配对才采纳 intent 里的令牌；已经配对后再来的令牌一律忽略（任何应用都能发同样的
+     * 启动，见 [shouldAdoptPairToken]）。忽略时不改任何状态，也不影响现有的桌面连接。
+     */
+    private fun adoptDesktopToken(token: String?) {
+        if (token == null) return
+        if (!shouldAdoptPairToken(DesktopCompanion.pairedToken(), token)) {
+            Log.i("ViewFile/Desktop",
+                "ignored a desktop pair token from an intent: already paired")
+            return
+        }
+        DesktopCompanion.arm(token)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

@@ -152,6 +152,9 @@ class _DesktopHomeState extends State<_DesktopHome> {
   String? _detail;
   bool _reading = false;
   bool _saving = false;
+
+  /// 正在读的那份快照。用户换快照、回到实时索引或关窗口时用它取消读取。
+  SnapshotCancellation? _snapshotCancellation;
   bool _online = false;
   bool _holdAutoConnect = false;
   bool _showingQuickActions = false;
@@ -222,6 +225,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
 
   @override
   void dispose() {
+    _snapshotCancellation?.cancel();
     WindowChrome.setStateListener(null);
     _lifecycle.dispose();
     unawaited(_shutDown());
@@ -829,11 +833,15 @@ class _DesktopHomeState extends State<_DesktopHome> {
   }
 
   Future<void> _openSnapshot(String path) async {
-    if (_saving) return;
+    // 不再因为「正在读一份」就把这次点击丢掉：换快照时先把上一份作废，让用户
+    // 不必等上一次读完。界面上的 loading 标记仍然只表示「有一份在读」。
+    _snapshotCancellation?.cancel();
+    final cancellation = SnapshotCancellation();
+    _snapshotCancellation = cancellation;
     setState(() => _saving = true);
     try {
-      final data = await _store.open(path);
-      if (!mounted) return;
+      final data = await _store.open(path, cancellation: cancellation);
+      if (!mounted || cancellation.isCancelled) return;
       setState(() {
         _snapshot = data;
         _releaseFallback();
@@ -841,9 +849,16 @@ class _DesktopHomeState extends State<_DesktopHome> {
         _detail = null;
         _resetFolders();
       });
+    } on SnapshotCancelledException {
+      // 用户自己换掉了这次打开，不当作错误提示。
     } catch (error) {
-      if (mounted) _showMessage('无法打开快照：${_brief(error)}');
+      if (mounted && !cancellation.isCancelled) {
+        _showMessage('无法打开快照：${_brief(error)}');
+      }
     } finally {
+      if (identical(_snapshotCancellation, cancellation)) {
+        _snapshotCancellation = null;
+      }
       if (mounted) setState(() => _saving = false);
     }
   }
@@ -868,20 +883,34 @@ class _DesktopHomeState extends State<_DesktopHome> {
       ],
       confirmButtonText: '导入',
     );
-    if (chosen == null || !mounted || _saving) return;
+    if (chosen == null || !mounted) return;
+    _snapshotCancellation?.cancel();
+    final cancellation = SnapshotCancellation();
+    _snapshotCancellation = cancellation;
     setState(() => _saving = true);
     try {
-      await _store.importFile(chosen.path);
+      await _store.importFile(chosen.path, cancellation: cancellation);
+      if (!mounted || cancellation.isCancelled) return;
       await _loadHistory();
       if (mounted) _showMessage('快照已导入。');
+    } on SnapshotCancelledException {
+      // 窗口关掉了或用户换了操作：不提示。
     } catch (error) {
-      if (mounted) _showMessage('无法导入快照：${_brief(error)}');
+      if (mounted && !cancellation.isCancelled) {
+        _showMessage('无法导入快照：${_brief(error)}');
+      }
     } finally {
+      if (identical(_snapshotCancellation, cancellation)) {
+        _snapshotCancellation = null;
+      }
       if (mounted) setState(() => _saving = false);
     }
   }
 
   void _showLive() {
+    // 回到实时索引：正在读的快照没有必要读完了。
+    _snapshotCancellation?.cancel();
+    _snapshotCancellation = null;
     setState(() {
       _snapshot = null;
       _workspace = 0;
