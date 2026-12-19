@@ -15,6 +15,7 @@ import 'ui/design.dart';
 import 'ui/kit.dart';
 import 'ui/file_workspace.dart';
 import 'ui/quick_actions.dart';
+import 'ui/settings_page.dart';
 import 'ui/snapshot_workspace.dart';
 import 'ui/space_workspace.dart';
 
@@ -159,6 +160,10 @@ class _DesktopHomeState extends State<_DesktopHome> {
   /// 正在读的那份快照。用户换快照、回到实时索引或关窗口时用它取消读取。
   SnapshotCancellation? _snapshotCancellation;
   bool _online = false;
+
+  /// 诊断日志当前是否在写（来源是设置页里的开关）。
+  /// 初始值取进程启动时 `VIEWFILE_LOG` 的效果，避免「其实在写日志、页面却显示关」。
+  bool _logToFile = DesktopLog.enabled;
   bool _holdAutoConnect = false;
   bool _showingQuickActions = false;
   bool? _compactSidebar;
@@ -992,6 +997,45 @@ class _DesktopHomeState extends State<_DesktopHome> {
     );
   }
 
+  /// 侧栏底部的「设置」入口：外观切换上方那枚齿轮。
+  Widget _settingsEntry(bool compact) => Center(
+    child: VfIconButton(
+      key: const ValueKey('sidebar-settings'),
+      icon: Icons.settings_outlined,
+      size: 36,
+      tooltip: '设置',
+      onPressed: () => unawaited(_openSettings()),
+    ),
+  );
+
+  /// 打开设置页。页面本身不碰通道，这里只负责组装状态与回调。
+  Future<void> _openSettings() async {
+    if (_closing) return;
+    await showDialog<void>(
+      context: context,
+      barrierColor: const Color(0x66000000),
+      builder: (context) => Center(
+        child: SettingsPage(
+          state: SettingsPageState(
+            appearance: widget.appearance,
+            logToFile: _logToFile,
+            logPath: DesktopLog.defaultPath(),
+            phoneConnected: _online,
+            health: _health,
+            entries: _activeIndex?.length,
+          ),
+          onAppearance: (mode) => unawaited(widget.onAppearance(mode)),
+          onLogToFile: (value) {
+            DesktopLog.initFile(value ? DesktopLog.defaultPath() : null);
+            if (mounted) setState(() => _logToFile = value);
+          },
+          onOpenLogDirectory: openLogDirectory,
+          onSyncNow: () => unawaited(_cycle(forceDiscovery: true)),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openQuickActions() async {
     if (_closing || _showingQuickActions) return;
     _showingQuickActions = true;
@@ -1441,6 +1485,8 @@ class _DesktopHomeState extends State<_DesktopHome> {
               ),
             ),
           const SizedBox(height: 8),
+          _settingsEntry(compact),
+          const SizedBox(height: 6),
           _appearanceControl(compact),
         ],
       ),
