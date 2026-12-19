@@ -18,6 +18,9 @@ internal data class AdbFrame(val kind: AdbFrameKind, val length: Int)
 
 internal object AdbShellProtocol {
     const val SOCKET_NAME = "viewfile.adb.v1"
+
+    /** 守护进程同时监听的本机回环 TCP 端口（应用侧走这里，避开 SELinux）。 */
+    const val TCP_PORT = 39147
     const val CMD_MAX_BYTES = 256 * 1024
     private const val HEADER_MAX = 4096
 

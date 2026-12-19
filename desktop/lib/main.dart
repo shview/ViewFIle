@@ -504,6 +504,13 @@ class _DesktopHomeState extends State<_DesktopHome> {
         }
         final workspace = await _controlFileWorkspace();
         return workspace.runControlSearch(query, limit);
+      case 'phoneSettings':
+        // 读手机端设置快照（与设置页走同一个 companion 通道），把条目数与特权层级
+        // 一起带回来，便于脚本化验收「ADB 授权是否真的生效」。
+        return _sync.requestSettings();
+      case 'rebuildIndex':
+        await _sync.requestRebuild();
+        return {'started': true};
       default:
         throw const FormatException('Unknown control action.');
     }

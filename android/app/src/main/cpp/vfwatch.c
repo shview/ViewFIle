@@ -28,6 +28,8 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <poll.h>
@@ -192,11 +194,33 @@ static int run_fanotify(void);
  *   出错：`ERR <原因>\n` 后关闭
  */
 #define ADB_SOCKET_NAME "viewfile.adb.v1"
+
+/* 应用侧连抽象 socket 会被 SELinux 拒绝，所以守护进程同时监听本机回环 TCP。 */
+#define ADB_TCP_PORT 39147
 #define ADB_DAEMON_COMM "viewfile-adbd"
 #define ADB_CMD_MAX (256 * 1024)
 #define ADB_HEADER_MAX 4096
 
 static int run_serve(void);
+/* 回环 TCP 监听（只绑 127.0.0.1）：应用连本机回环不受 shell socket 的 SELinux 限制。 */
+static int adb_bind_tcp(void) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(ADB_TCP_PORT);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+        fprintf(stderr, "tcp bind(%d): %s\n", ADB_TCP_PORT, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static int run_ping(void);
 
 
@@ -654,28 +678,56 @@ static int run_serve(void) {
     signal(SIGCHLD, SIG_IGN); /* 每个连接的子进程由内核自动回收 */
     int server = adb_bind_socket();
     if (server < 0) return 1;
-    fprintf(stderr, "serving %s\n", ADB_SOCKET_NAME);
+    /*
+     * 应用（untrusted_app）连 shell 身份进程创建的抽象 socket 会被 SELinux 拒掉
+     * （实测 Pixel/Android 17：connect Permission denied），所以再开一个只绑在
+     * 127.0.0.1 的回环 TCP 监听：应用连本机回环是允许的，桌面端仍可用抽象 socket 探活。
+     */
+    int tcp = adb_bind_tcp();
+    fprintf(stderr, "serving %s%s\n", ADB_SOCKET_NAME,
+            tcp >= 0 ? " (tcp 127.0.0.1)" : " (unix only)");
     for (;;) {
-        int client = accept(server, NULL, NULL);
-        if (client < 0) {
+        struct pollfd fds[2];
+        nfds_t count = 0;
+        fds[count].fd = server;
+        fds[count].events = POLLIN;
+        count++;
+        if (tcp >= 0) {
+            fds[count].fd = tcp;
+            fds[count].events = POLLIN;
+            count++;
+        }
+        int ready = poll(fds, count, -1);
+        if (ready <= 0) {
             if (errno == EINTR) continue;
-            fprintf(stderr, "accept: %s\n", strerror(errno));
+            fprintf(stderr, "poll: %s\n", strerror(errno));
             break;
         }
-        /*
-         * 每个连接 fork 一个子进程处理：一条长命令（列一批目录可能十几秒）不能把
-         * 同时进来的探活命令堵住，否则应用侧的 tier 查询会被拖住。
-         */
-        pid_t worker = fork();
-        if (worker == 0) {
-            close(server);
-            adb_handle_connection(client);
+        for (nfds_t i = 0; i < count; i++) {
+            if ((fds[i].revents & POLLIN) == 0) continue;
+            int client = accept(fds[i].fd, NULL, NULL);
+            if (client < 0) {
+                if (errno == EINTR) continue;
+                fprintf(stderr, "accept: %s\n", strerror(errno));
+                continue;
+            }
+            /*
+             * 每个连接 fork 一个子进程处理：一条长命令（列一批目录可能十几秒）不能把
+             * 同时进来的探活命令堵住，否则应用侧的 tier 查询会被拖住。
+             */
+            pid_t worker = fork();
+            if (worker == 0) {
+                close(server);
+                if (tcp >= 0) close(tcp);
+                adb_handle_connection(client);
+                close(client);
+                _exit(0);
+            }
             close(client);
-            _exit(0);
         }
-        close(client);
     }
     close(server);
+    if (tcp >= 0) close(tcp);
     return 0;
 }
 
