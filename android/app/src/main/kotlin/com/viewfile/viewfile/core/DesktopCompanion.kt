@@ -41,6 +41,9 @@ internal object DesktopCompanion {
     @Synchronized
     fun pairedToken(): String? = activeToken
 
+    /** 现在是否真有桌面端连着：有活跃会话时不再接受 intent 带来的新令牌（防挤下线）。 */
+    fun isSessionActive(): Boolean = activeToken != null
+
     @Synchronized
     fun arm(token: String) {
         if (!tokenPattern.matches(token)) return

@@ -20,10 +20,15 @@ class PairTokenPolicyTest {
     }
 
     @Test
-    fun ignoresLaterTokensSoAnotherAppCannotEvictThePairing() {
-        assertFalse(shouldAdoptPairToken(token, token))
-        assertFalse(shouldAdoptPairToken(token, "fedcba9876543210fedcba9876543210"))
-        // 空存储 = 还没配过对：这一份仍然要接受，否则断开后就再也配不上了。
+    fun aLiveSessionCannotBeEvictedByAnotherStart() {
+        assertFalse(shouldAdoptPairToken(token, token, sessionActive = true))
+        assertFalse(shouldAdoptPairToken(token, "fedcba9876543210fedcba9876543210", sessionActive = true))
+    }
+
+    @Test
+    fun aStaleTokenIsReplacedWhenNothingIsConnected() {
+        // 断开后残留的旧令牌必须能被替换，否则一旦断开就再也配不上对。
+        assertTrue(shouldAdoptPairToken(token, "fedcba9876543210fedcba9876543210", sessionActive = false))
         assertTrue(shouldAdoptPairToken("", "fedcba9876543210fedcba9876543210"))
     }
 

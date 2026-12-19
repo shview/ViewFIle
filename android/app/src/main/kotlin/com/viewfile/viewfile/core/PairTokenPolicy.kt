@@ -13,7 +13,8 @@ internal val PAIR_TOKEN_PATTERN = Regex("[0-9a-fA-F]{32}")
  * 所以：已经有一个生效中的令牌（[stored] 非空）时，后来的 intent 一律不采纳（调用方只记一条
  * 日志）。桌面端断开后令牌会在空闲超时后作废，那时再来的令牌又能被接受——也就是「重新配对」。
  */
-internal fun shouldAdoptPairToken(stored: String?, incoming: String?): Boolean {
-    if (!stored.isNullOrEmpty()) return false
+internal fun shouldAdoptPairToken(stored: String?, incoming: String?, sessionActive: Boolean = false): Boolean {
+    // 只有在「已经有桌面端连着」时才拒绝：断开后残留的令牌必须能被替换，否则再也配不上对。
+    if (sessionActive && !stored.isNullOrEmpty()) return false
     return incoming != null && PAIR_TOKEN_PATTERN.matches(incoming)
 }

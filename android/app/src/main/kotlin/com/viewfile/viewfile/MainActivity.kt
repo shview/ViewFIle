@@ -61,7 +61,7 @@ class MainActivity : FlutterActivity() {
      */
     private fun adoptDesktopToken(token: String?) {
         if (token == null) return
-        if (!shouldAdoptPairToken(DesktopCompanion.pairedToken(), token)) {
+        if (!shouldAdoptPairToken(DesktopCompanion.pairedToken(), token, DesktopCompanion.isSessionActive())) {
             Log.i("ViewFile/Desktop",
                 "ignored a desktop pair token from an intent: already paired")
             return

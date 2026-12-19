@@ -51,9 +51,34 @@ internal object DesktopIndexWire {
             when (frame.mode) {
                 "full" -> if (frame.snap != null) {
                     val snap = frame.snap
-                    for (i in 0 until snap.rowCount) {
-                        if (!IndexRows.isAlive(snap, i)) continue
-                        row(snap, i)
+                    if (snap.delta == null) {
+                        // 没有增量的一代：整份 base 都活着，直接写。
+                        for (i in 0 until snap.rowCount) {
+                            if (!IndexRows.isAlive(snap, i)) continue
+                            row(snap, i)
+                        }
+                    } else {
+                        // 带增量时先收集活行的 id，再跳过「父行不在这一帧里」的孤儿行：
+                        // 桌面端会校验每一行都能从根走到，缺一个父行就整份拒绝导入。
+                        // 有孤儿说明内存索引的不变式被破坏了，记一条日志（数量很小）。
+                        val alive = HashSet<Long>(snap.rowCount * 2)
+                        for (i in 0 until snap.rowCount) {
+                            if (IndexRows.isAlive(snap, i)) alive.add(IndexRows.entryId(snap, i))
+                        }
+                        var orphans = 0
+                        for (i in 0 until snap.rowCount) {
+                            if (!IndexRows.isAlive(snap, i)) continue
+                            val parent = IndexRows.parentEntryId(snap, i)
+                            if (parent != 0L && parent !in alive) {
+                                orphans++
+                                continue
+                            }
+                            row(snap, i)
+                        }
+                        if (orphans > 0) {
+                            android.util.Log.w("ViewFile/Desktop",
+                                "desktop frame skipped $orphans orphan rows (parent not alive)")
+                        }
                     }
                 } else if (rows != null) for (i in 0 until rows.n) row(rows, i)
                 "delta" -> for (change in checkNotNull(frame.changes)) {
