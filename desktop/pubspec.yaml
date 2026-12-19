@@ -1,7 +1,7 @@
 ﻿name: viewfile_desktop
 description: Android 文件索引与快照的 Windows 客户端
 publish_to: none
-version: 1.6.1+17
+version: 1.6.2+18
 
 environment:
   sdk: ^3.11.4

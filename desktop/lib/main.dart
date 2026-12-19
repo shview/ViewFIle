@@ -1026,7 +1026,7 @@ class _DesktopHomeState extends State<_DesktopHome> {
           ),
           onAppearance: (mode) => unawaited(widget.onAppearance(mode)),
           onLogToFile: (value) {
-            DesktopLog.initFile(value ? DesktopLog.defaultPath() : null);
+            DesktopLog.setEnabled(value);
             if (mounted) setState(() => _logToFile = value);
           },
           onOpenLogDirectory: openLogDirectory,

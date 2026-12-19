@@ -20,8 +20,47 @@ class DesktopLog {
 
   static bool get enabled => _file != null;
 
+  /// 持久化开关的标记文件：设置页把开关写在这里，下次启动也就跟着开。
+  static File get _marker => File('${_settingsDirectory()}\\diagnostic-log-on');
+
+  static String _settingsDirectory() {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['HOME'] ??
+        Directory.systemTemp.path;
+    return '$appData\\ViewFile Desktop';
+  }
+
+  /// 设置页用这个开关：写标记 + 立即生效（`initFile`）。
+  static void setEnabled(bool enabled) {
+    try {
+      final marker = _marker;
+      marker.parent.createSync(recursive: true);
+      if (enabled) {
+        if (!marker.existsSync()) marker.createSync(recursive: true);
+        initFile(defaultPath());
+      } else {
+        if (marker.existsSync()) marker.deleteSync();
+        initFile(null);
+      }
+    } catch (_) {
+      // 写标记失败不影响当前会话里已经打开/关闭的状态。
+    }
+  }
+
+  /// 持久化开关当前是否为开。
+  static bool get persistedEnabled {
+    try {
+      return _marker.existsSync();
+    } catch (_) {
+      return false;
+    }
+  }
   static void initFromEnvironment() {
     final value = Platform.environment['VIEWFILE_LOG']?.trim();
+    if (persistedEnabled && (value == null || value.isEmpty)) {
+      initFile(defaultPath());
+      return;
+    }
     if (value == null || value.isEmpty || value == '0') return;
     initFile(value == '1' ? defaultPath() : value);
   }
