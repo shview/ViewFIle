@@ -33,6 +33,17 @@ class EngineApi {
   Future<Map<dynamic, dynamic>> stats() async =>
       Map<dynamic, dynamic>.from(await _m.invokeMethod('stats'));
 
+  /// 只读诊断快照：索引规模、置脏年龄、上次折叠/同步、监听模式与覆盖、桌面连接。
+  /// 与 [stats] 一样不触发任何重建或设置改动；拿不到的字段是 null。
+  Future<Map<String, Object?>> diagnostics() async =>
+      Map<String, Object?>.from(await _m.invokeMethod('diagnostics'));
+
+  /// 只读诊断：这个路径为什么没被索引（不存在 / 读不到 / 被范围规则排除 / 超出深度 /
+  /// 在索引 / 父目录在索引）。不查库、不触发同步。
+  Future<Map<String, Object?>> diagnosePath(String path) async =>
+      Map<String, Object?>.from(
+          await _m.invokeMethod('diagnosePath', {'path': path}));
+
   Future<int> ensureIndexLoaded() async =>
       await _m.invokeMethod<int>('ensureIndexLoaded') ?? 0;
 

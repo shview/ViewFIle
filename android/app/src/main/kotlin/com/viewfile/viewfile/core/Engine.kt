@@ -54,6 +54,12 @@ object Engine {
     private val activeGeneration = AtomicLong()
     private val operationSequence = AtomicLong()
     private val syncCount = AtomicInteger()
+
+    // 诊断用：累计执行过多少次同步、上一次的耗时与所在 lane（都只写这些只读字段）。
+    private val syncTotal = AtomicInteger()
+    @Volatile private var lastSyncMs = 0L
+    @Volatile private var lastSyncLane = ""
+    @Volatile private var lastSyncComplete = true
     private val hintLock = Any()
     private var hintSequence = 0L
     private var hintFloor = 0L
@@ -342,6 +348,82 @@ object Engine {
         "dbBytes" to Db.sizeBytes(appContext),
     )
 
+    /**
+     * 「这个路径为什么没被索引」：只读一次文件系统状态与内存索引，不查库、不触发同步。
+     * 深度判定需要按 area 算，这里不做（[PathDiagnosis] 的 `withinDepth` 直接给 true），
+     * 因此结论里 `depthKnown` 是 false——界面照实说「深度未判定」，不编。
+     */
+    fun diagnosePath(path: String): Map<String, Any?> {
+        val policy = activeIndexConfig.scope
+        val file = File(path)
+        val exists = file.exists()
+        val isDir = file.isDirectory
+        val parent = path.substringBeforeLast('/', "/").ifEmpty { "/" }
+        val inIndex = isDir && index.containsDir(path)
+        val parentInIndex = index.dirId(parent) != null
+        val allowed = if (isDir) policy.allowsDirectory(path) else policy.allowsFile(file.name)
+        val reason = when {
+            allowed -> null
+            !isDir && policy.excludedExtensions.any { file.name.endsWith(".$it", ignoreCase = true) } ->
+                "扩展名已在排除列表：${policy.excludedExtensions.joinToString("、")}"
+            else -> "路径落在排除目录下：${policy.excludedDirectories.joinToString("、")}"
+        }
+        return diagnosePathCore(
+            path = path,
+            exists = exists,
+            readable = exists && file.canRead(),
+            isDir = isDir,
+            inIndex = inIndex,
+            parentInIndex = parentInIndex,
+            allowedByScope = allowed,
+            scopeReason = reason,
+            withinDepth = true,
+        ) + mapOf("depthKnown" to false, "depthIndexed" to (activeIndexConfig.deepData))
+    }
+
+    /** lane 的短名字，用在诊断输出里。 */
+    private fun laneName(shared: Boolean, privileged: Boolean): String = when {
+        shared && privileged -> "shared+privileged"
+        shared -> "shared"
+        privileged -> "privileged"
+        else -> "-"
+    }
+
+    /**
+     * 诊断用只读快照：索引规模、代际、置脏年龄、上次折叠/同步、监听模式与覆盖、桌面连接。
+     * 只读 volatile 字段与只读结构，不加锁阻塞、不触发重建、不改设置；`stats()` 里那次
+     * su 探测（最长 5 秒）这里也不做。拿不到的字段给 null，让界面显示「未知」而不是编数字。
+     */
+    fun diagnostics(): Map<String, Any?> {
+        val snap = index.publishedSnapshot()
+        val watcher = synchronized(watcherLock) { watcher }
+        val watcherInfo = watcher?.diagnostics() ?: mapOf("mode" to "none")
+        return mapOf(
+            "entries" to index.size(),
+            "live" to snap.liveCount,
+            "base" to snap.baseN,
+            "tail" to snap.tailN,
+            "tombstones" to index.tombstoneCount(),
+            "indexRevision" to indexRevision.get(),
+            "generation" to activeGeneration.get(),
+            "staleMs" to index.staleForMs(),
+            "lastFoldMs" to lastSyncReloadMs.takeIf { it > 0 },
+            "loadMs" to loadMs,
+            "syncTotal" to syncTotal.get(),
+            "syncRunning" to (syncCount.get() > 0),
+            "lastSyncMs" to lastSyncMs.takeIf { it > 0 },
+            "lastSyncLane" to lastSyncLane.takeIf { it.isNotEmpty() },
+            "lastSyncComplete" to lastSyncComplete,
+            "pendingExact" to watcherSyncRouter.pendingExactCount(),
+            "watcher" to watcherInfo,
+            "desktop" to desktopWatching,
+            "tier" to PrivShell.tier().name,
+            "root" to rootGranted,
+            "lastScanMs" to lastScan?.elapsedMs,
+            "lastScanAt" to lastScanAt.takeIf { it > 0 },
+            "lastScanEntries" to lastScan?.let { it.files + it.dirs },
+        )
+    }
     /** VACUUM 压缩主库（串行在 scanExec，避免与写冲突）；pageSize 用于切换页大小 */
     fun vacuumAsync(pageSize: Int?, cb: (Map<String, Any?>) -> Unit) {
         scanExec.execute {
@@ -765,6 +847,7 @@ object Engine {
             }
         }
         syncCount.incrementAndGet()
+        syncTotal.incrementAndGet()
 
         fun targetsForRoot(root: String): List<String>? {
             if (scope.full) return null
@@ -839,6 +922,9 @@ object Engine {
             .whenComplete { value, error ->
                 syncCount.decrementAndGet()
                 if (error != null) {
+                    lastSyncMs = SystemClock.elapsedRealtime() - queuedAt
+                    lastSyncLane = laneName(shared, privileged)
+                    lastSyncComplete = false
                     Log.e("ViewFile/Sync", "sync probe failed", error)
                     cb?.invoke(mapOf("ok" to false, "error" to (error.cause?.message ?: error.toString())))
                     return@whenComplete
@@ -854,6 +940,9 @@ object Engine {
                     db === connection && activeGeneration.get() == generation
                 val elapsed = SystemClock.elapsedRealtime() - queuedAt
                 val deferred = rootResults.values.sumOf { it.deferred }
+                lastSyncMs = elapsed
+                lastSyncLane = laneName(shared, privileged)
+                lastSyncComplete = complete
                 Log.i("ViewFile/Sync", "reconcile complete=$complete elapsed=$elapsed ms " +
                     "+$added -$removed ~$updated dirs=$directories deferred=$deferred sharedYielded=$sharedYielded")
                 if (added + removed + updated > 0) {

@@ -139,6 +139,12 @@ class SearchIndex {
 
     internal fun publishedSnapshot(): Snapshot = snapshot
 
+    /** 诊断用：当前代际里被墓碑的行数（base 区间 + 尾部）。 */
+    internal fun tombstoneCount(): Int {
+        val d = snapshot.delta ?: return 0
+        return d.deadTins.cardinality() + d.deadTail.cardinality()
+    }
+
     internal fun publishedRows(): SoA? = snapshot.soa
 
     internal fun isStale(): Boolean = stale

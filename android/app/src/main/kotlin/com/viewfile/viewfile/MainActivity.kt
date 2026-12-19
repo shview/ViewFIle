@@ -99,6 +99,24 @@ class MainActivity : FlutterActivity() {
                             main.post { result.success(stats) }
                         }.start()
                     }
+                    "diagnostics" -> {
+                        // 只读快照：里面有一次 tier 读取，跟 stats 一样放到后台线程，别堵平台线程。
+                        Thread {
+                            val info = Engine.diagnostics()
+                            main.post { result.success(info) }
+                        }.start()
+                    }
+                    "diagnosePath" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.error("bad_path", "需要 path 参数", null)
+                        } else {
+                            Thread {
+                                val info = Engine.diagnosePath(path)
+                                main.post { result.success(info) }
+                            }.start()
+                        }
+                    }
                     "ensureIndexLoaded" -> Engine.loadIndexAsync { n ->
                         main.post { result.success(n) }
                     }

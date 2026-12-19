@@ -254,6 +254,29 @@ class TreeWatcher(
 
     fun isRunning() = running
 
+    /**
+     * 诊断用：监听现在是怎么跑的、覆盖到哪。纯读 volatile 字段，不加锁、不触发任何重建。
+     * mode 的含义：fanotify = 单挂载点监听；inotify = 逐目录监听且辅助进程在跑；
+     * fallback = 只有媒体观察 + 轮询（辅助进程没起来或覆盖被丢弃）；none = 没在监听。
+     */
+    fun diagnostics(): Map<String, Any?> {
+        val mode = when {
+            !running -> "none"
+            fanWatcherActive -> "fanotify"
+            rootProc?.isAlive == true && watchedDirCount > 0 -> if (usingShizuku) "shizuku" else "inotify"
+            else -> "fallback"
+        }
+        return mapOf(
+            "mode" to mode,
+            "rootMode" to rootMode,
+            "watchedDirs" to watchedDirCount,
+            "installedDirs" to installedNativePaths.size,
+            "fanUnavailable" to fanWatcherUnavailable,
+            "fallbackPoll" to (fallbackPoll != null),
+            "mediaObserver" to (mediaObserver != null),
+        )
+    }
+
     internal fun rememberSharedDirectories(paths: Set<String>) = synchronized(lifecycleLock) {
         for (path in paths.filter { canPollShared(it) && eligibleSharedProbe(it) }) {
             recentSharedPaths.remove(path)

@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../api/engine_api.dart';
 import '../theme.dart';
 import '../utils/index_scope_options.dart';
+import 'diagnostics_section.dart';
 import 'index_scope_page.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -401,6 +402,7 @@ class _SettingsPageState extends State<SettingsPage>
               title: Text('无后台常驻'),
               subtitle: Text('索引刷新只发生在打开 app 与前台使用期间，退出不消耗电量'),
             ),
+            const DiagnosticsSection(),
           ],
         ),
       ),

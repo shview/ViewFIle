@@ -324,6 +324,9 @@ internal class WatcherSyncCoalescer(
     internal fun isRunning(): Boolean = running
     internal fun hasPendingFull(): Boolean = pending && pendingFull
     internal fun hasPendingExact(): Boolean = pendingDirty.isNotEmpty()
+
+    /** 诊断用：精确待办队列里还有多少个目录。 */
+    internal fun pendingExactCount(): Int = pendingDirty.size
 }
 
 internal data class RoutedWatcherSync<C>(
@@ -406,6 +409,9 @@ internal class WatcherSyncConfigRouter<C>(cap: Int = MAX_DIRTY_SYNC_SCOPE) {
     }
 
     fun hasPendingExact(): Boolean = coalescer.hasPendingExact()
+
+    /** 诊断用：精确待办队列长度。 */
+    fun pendingExactCount(): Int = coalescer.pendingExactCount()
 
     /** 当前前台配置；不在前台时为 null，同步结果不该再回给过期的界面。 */
     fun notifyConfig(): C? = config.takeIf { desiredForeground }
