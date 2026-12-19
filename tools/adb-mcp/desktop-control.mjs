@@ -25,6 +25,17 @@ function statePath() {
   return join(appData, 'ViewFile Desktop', 'DesktopControl.json');
 }
 
+// 状态文件里的 pid 是写这份状态的那个 ViewFile：进程没了就说明状态过期了，
+// 别再连一个已经不在的端口（否则报的是连接错误，而不是"请重新启动"）。
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM = 进程在，只是当前用户没权限给它发信号。
+    return error.code === 'EPERM';
+  }
+}
 async function readState(path) {
   let file;
   try {
@@ -45,13 +56,17 @@ async function readState(path) {
   } finally {
     await file.close();
   }
+  let state;
   try {
     if (length > stateMaxBytes) throw new Error('State exceeds maximum size.');
     const data = JSON.parse(buffer.toString('utf8', 0, length).replace(/^\uFEFF/u, ''));
-    return stateSchema.parse(data);
+    state = stateSchema.parse(data);
   } catch {
     throw new Error('Invalid ViewFile desktop control state. Restart ViewFile.exe with --mcp.');
   }
+  // 状态过期（写它的进程已经不在）和"没启动过"对调用方是一回事。
+  if (!isProcessAlive(state.pid)) throw new Error(startDesktop);
+  return state;
 }
 
 function postControl({ port, token }, action, args, timeoutMs) {

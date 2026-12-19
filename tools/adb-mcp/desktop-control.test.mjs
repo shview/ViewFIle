@@ -134,3 +134,19 @@ test('bounds time and rejects malformed state without leaking it', async (t) => 
     /Invalid ViewFile desktop control state/.test(error.message) && !error.message.includes(token));
   assert.equal(calls.length, 1);
 });
+
+test('a state file left behind by a dead process is reported as "start ViewFile"', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'viewfile-desktop-dead-'));
+  const path = join(temp, 'DesktopControl.json');
+  t.after(async () => {
+    await rm(path, { force: true });
+    await rmdir(temp);
+  });
+  // 4,000,000 is above any real pid window on Windows, so it cannot be alive.
+  await writeFile(path, JSON.stringify({ version: 1, pid: 4_000_000, port: 1, token }));
+  const error = await callDesktop('status', {}, { path }).then(
+    () => assert.fail('a dead pid must not be used'),
+    (reason) => reason,
+  );
+  assert.match(error.message, /Start ViewFile\.exe with --mcp/u);
+});
