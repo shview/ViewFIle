@@ -1,4 +1,4 @@
-﻿package com.viewfile.viewfile.core
+package com.viewfile.viewfile.core
 
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
@@ -118,6 +118,9 @@ class SearchIndex {
      */
     @Volatile private var stale = true
 
+    /** 置脏的时刻（单调时钟，纳秒）。不脏时清零。 */
+    @Volatile private var staleSinceNanos = 0L
+
     /** 折叠阈值；测试里可以调小以触发折叠。 */
     @Volatile internal var deltaLimits = DeltaLimits()
 
@@ -138,7 +141,14 @@ class SearchIndex {
 
     internal fun isStale(): Boolean = stale
 
+    /** 从置脏到现在的毫秒数；不脏时为 0。折叠被钉住的旧快照挡住时用它判「脏太久了」。 */
+    internal fun staleForMs(): Long {
+        val since = staleSinceNanos
+        return if (!stale || since == 0L) 0L else (System.nanoTime() - since) / 1_000_000L
+    }
+
     internal fun markStale() {
+        if (!stale) staleSinceNanos = System.nanoTime()
         stale = true
     }
 
@@ -211,6 +221,7 @@ class SearchIndex {
     internal fun publish(prepared: Snapshot): Int {
         snapshot = prepared
         stale = false
+        staleSinceNanos = 0L
         lineageStartedAt = System.currentTimeMillis()
         generation++
         tailById.clear()
@@ -773,6 +784,7 @@ class SearchIndex {
         for ((i, row) in changes.added.withIndex()) tailById[row.entryId] = prevTailN + i
         snapshot = Snapshot(s, snap.dirs, snap.dirDenseIdx, snap.denseStats, next)
         stale = false
+        staleSinceNanos = 0L
         generation++
         return true
     }

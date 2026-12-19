@@ -259,17 +259,15 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_NCHITTEST: {
-      const LRESULT default_hit = DefWindowProc(hwnd, message, wparam, lparam);
-      if (default_hit != HTCLIENT) {
-        return default_hit;
-      }
+      // 自己算，不先问 DefWindowProc：窗口样式里还留着 WS_CAPTION，系统会把顶部条带
+      // 判成标题栏或边缩放；最大化以后缩放无效，于是拖动和双击就全都失效了。
       POINT screen_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      RECT bounds;
-      GetWindowRect(hwnd, &bounds);
+      ScreenToClient(hwnd, &screen_point);
       RECT client;
       GetClientRect(hwnd, &client);
-      const int x = screen_point.x - bounds.left;
-      const int y = screen_point.y - bounds.top;
+      // 客户区坐标：最大化时客户区相对窗口有 frame 的内缩，ScreenToClient 已经算进去了。
+      const int x = screen_point.x;
+      const int y = screen_point.y;
       if (!IsZoomed(hwnd)) {
         const int frame = ResizeFrame(hwnd);
         const bool left = x < frame;
@@ -286,11 +284,17 @@ Win32Window::MessageHandler(HWND hwnd,
         if (bottom) return HTBOTTOM;
       }
       const int caption = ScaledDips(hwnd, kCaptionHeightDips);
-      if (y >= 0 && y < caption) {
-        if (x >= client.right - ScaledDips(hwnd, kCaptionButtonsWidthDips)) {
+      const int buttons = ScaledDips(hwnd, kCaptionButtonsWidthDips);
+      // 最大化时客户区相对窗口上边有 frame 的内缩：那条 8 像素的边也该算标题条，
+      // 否则贴着屏幕上沿按下会落到 HTCLIENT 上，拖不动。
+      const int captionTop = IsZoomed(hwnd) ? -ResizeFrame(hwnd) : 0;
+      if (y >= captionTop && y < caption && x >= 0 && x < client.right) {
+        if (x >= client.right - buttons) {
           // The app paints and handles minimize / maximize / close here.
           return HTCLIENT;
         }
+        // HTCAPTION is what makes dragging, double-click to maximize / restore and
+        // dragging a maximized window back down the system's job.
         return HTCAPTION;
       }
       return HTCLIENT;

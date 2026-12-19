@@ -572,6 +572,14 @@ object Engine {
             desktopExportRevision?.let { it != indexRevision.get() } == true
     }
 
+    /**
+     * 钉住旧快照只是「别为了省事就折叠」的理由，不该把索引拖在旧数据上：一次吃不下的增量
+     * 会让索引置脏，而桌面端连着时 [desktopExportRevision] 一直钉着旧代，折叠就永远不发生了。
+     * 所以脏超过 [PINNED_STALE_LIMIT_MS] 就照样折叠，代价是那一小段时间内同一堆里多一份旧 SoA。
+     */
+    private fun foldBlockedByPin(): Boolean =
+        exportPinsOlderIndex() && index.staleForMs() < PINNED_STALE_LIMIT_MS
+
     fun searchStartAsync(
         query: String,
         scopes: List<String>?,
@@ -1397,6 +1405,8 @@ object Engine {
 
     /** 最近这个时间窗口内有人读过索引，才值得在后台折叠。 */
     private const val INDEX_READ_WINDOW_MS = 10_000L
+    /** 旧快照被钉住时，脏超过这个时间也照样折叠，见 [foldBlockedByPin]。 */
+    private const val PINNED_STALE_LIMIT_MS = 60_000L
 
     /**
      * 只置脏，不排重建。真正重建的时机是：
@@ -1412,7 +1422,7 @@ object Engine {
             scheduleDeferredFold(0)
             return
         }
-        if (exportPinsOlderIndex() || desktopCanDeferMobileReload()) return
+        if (foldBlockedByPin() || desktopCanDeferMobileReload()) return
         if (recentIndexRead()) scheduleDeferredFold()
     }
 
@@ -1421,7 +1431,7 @@ object Engine {
             if (foldTask?.isDone == false) return
             foldTask = syncReloadScheduler.schedule({
                 scanExec.execute {
-                    if (index.isStale() && !scanRequested && !exportPinsOlderIndex() &&
+                    if (index.isStale() && !scanRequested && !foldBlockedByPin() &&
                         !desktopCanDeferMobileReload()) {
                         runCatching { reload("lazy") }
                             .onSuccess { desktopBaselineRequested = false }
@@ -1441,7 +1451,7 @@ object Engine {
     private fun ensureFreshForRead(budgetMs: Long = 5000L): Boolean {
         if (!index.isStale()) return true
         // 导出会话钉住旧快照时先不折叠：和之前一样，等它关掉再重建，避免同堆里三份 SoA。
-        if (exportPinsOlderIndex()) return true
+        if (foldBlockedByPin()) return true
         val deadline = SystemClock.elapsedRealtime() + budgetMs
         while (index.isStale()) {
             val remaining = deadline - SystemClock.elapsedRealtime()
