@@ -15,6 +15,8 @@ internal data class DesktopIndexFrame(
     val snap: SearchIndex.Snapshot? = null,
     val changes: List<DesktopRowChange>? = null,
     val error: String? = null,
+    /** 手机侧只读状态（深度索引 / 系统分区 / 紧凑数据库 / root / 存储权限 / 监听模式），随每个帧下发。 */
+    val settings: Map<String, Any?>? = null,
 )
 
 internal fun desktopParentId(rows: SearchIndex.SoA, row: Int): Long =
@@ -45,6 +47,23 @@ internal object DesktopIndexWire {
             frame.error?.let {
                 ascii(",\"error\":")
                 text(it)
+            }
+            frame.settings?.let { settings ->
+                ascii(",\"settings\":{")
+                var first = true
+                for ((key, value) in settings) {
+                    if (!first) ascii(",")
+                    first = false
+                    text(key)
+                    ascii(":")
+                    when (value) {
+                        null -> ascii("null")
+                        is Boolean -> ascii(if (value) "true" else "false")
+                        is Number -> integer(value.toLong())
+                        else -> text(value.toString())
+                    }
+                }
+                ascii("}")
             }
             ascii("}\n")
             val rows = frame.rows

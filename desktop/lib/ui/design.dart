@@ -735,6 +735,9 @@ String timeLabel(DateTime value) {
 
 String percentLabel(double ratio) => '${(ratio * 100).toStringAsFixed(1)}%';
 
+/// 占比列的文字：父目录大小未知时写「—」，否则保留 1 位小数。
+String shareLabel(double? ratio) => ratio == null ? '—' : percentLabel(ratio);
+
 /// Keeps a long breadcrumb readable by scrolling towards its end.
 class BreadcrumbStrip extends StatelessWidget {
   const BreadcrumbStrip({super.key, required this.child});

@@ -35,17 +35,55 @@ class MainActivity : FlutterActivity() {
     private var scanStartMs = 0L
     private val appIconCache = HashMap<String, ByteArray>()
 
+    private companion object {
+        /** 桌面端设置页用这两个动作扩展：`adb shell am start … --es viewfile_action rebuild|sync`。 */
+        const val DESKTOP_ACTION_EXTRA = "viewfile_action"
+        const val DESKTOP_ACTION_REBUILD = "rebuild"
+        const val DESKTOP_ACTION_SYNC = "sync"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val desktopToken = takeDesktopToken(intent)
+        val desktopAction = takeDesktopAction(intent)
         super.onCreate(savedInstanceState)
         adoptDesktopToken(desktopToken)
+        runDesktopAction(desktopAction)
     }
 
     override fun onNewIntent(intent: Intent) {
         val desktopToken = takeDesktopToken(intent)
+        val desktopAction = takeDesktopAction(intent)
         super.onNewIntent(intent)
         setIntent(intent)
         adoptDesktopToken(desktopToken)
+        runDesktopAction(desktopAction)
+    }
+
+    /** 桌面端设置页带来的动作（只认下面两个；一次 intent 只执行一次）。 */
+    private fun takeDesktopAction(intent: Intent?): String? {
+        if (intent == null) return null
+        val action = runCatching { intent.getStringExtra(DESKTOP_ACTION_EXTRA) }.getOrNull()
+        intent.removeExtra(DESKTOP_ACTION_EXTRA)
+        return action
+    }
+
+    /**
+     * 「立即同步」与「重建索引」：桌面端用 `am start --es viewfile_action …` 拉起应用后执行一次。
+     * 参数从当前生效的扫描配置取，桌面端不需要知道那几个开关；不写任何设置。
+     */
+    private fun runDesktopAction(action: String?) {
+        if (action == null) return
+        when (action) {
+            DESKTOP_ACTION_REBUILD -> Engine.rebuildCurrentAsync { ok ->
+                Log.i("ViewFile/Desktop", "desktop requested rebuild, ok=$ok")
+            }
+            DESKTOP_ACTION_SYNC -> Engine.syncAsync(
+                Engine.currentRootIndex, Engine.currentDeepData,
+            ) { info ->
+                Log.i("ViewFile/Desktop", "desktop requested sync, ok=${info["ok"]}")
+            }
+            else -> Log.i("ViewFile/Desktop", "unknown desktop action: $action")
+        }
     }
 
     private fun takeDesktopToken(intent: Intent?): String? {

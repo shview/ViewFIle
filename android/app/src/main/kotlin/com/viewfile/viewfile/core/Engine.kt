@@ -203,7 +203,9 @@ object Engine {
             if (reloadRequired) scheduleSyncReload(forceDesktopBaseline = true)
         }
         try {
-            send(frame)
+            // 手机侧只读状态随每个帧下发：桌面端设置页据此显示深度索引/系统分区/紧凑数据库/
+            // root/存储权限/监听模式，不需要再加一条查询通道。
+            send(frame.copy(settings = desktopSettings()))
         } finally {
             if (frame.rows != null) {
                 synchronized(sessionLock) { desktopExportRevision = null }
@@ -289,6 +291,7 @@ object Engine {
         val usableScope: Boolean = true,
     ) {
         val rootEnabled get() = boolean("root")
+        val systemPartitions get() = boolean("sys")
         val deepData get() = boolean("deep")
         val tier get() = fingerprint?.substringAfter("tier=", "")?.substringBefore(',')
             ?.let { name -> PrivShell.Tier.entries.firstOrNull { it.name == name } }
@@ -394,6 +397,55 @@ object Engine {
         else -> "-"
     }
 
+    /**
+     * 桌面端设置页要显示的「手机侧状态」：只读、便宜，随每个索引帧一起下发。
+     * 深度索引 / 系统分区从最近一次扫描配置的指纹里读，紧凑数据库按索引库的页大小推，
+     * 存储权限用 Environment 查询；拿不到就给 null，界面显示「未知」。
+     */
+    fun desktopSettings(): Map<String, Any?> {
+        val config = activeIndexConfig
+        val watcher = synchronized(watcherLock) { watcher }
+        return desktopSettingsOf(
+            deep = config.deepData,
+            system = config.rootEnabled,
+            pageSize = runCatching { db.rawQuery("PRAGMA page_size", null).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else null
+            } }.getOrNull(),
+            root = rootGranted,
+            storage = runCatching {
+                android.os.Build.VERSION.SDK_INT >= 30 &&
+                    android.os.Environment.isExternalStorageManager()
+            }.getOrNull(),
+            watchMode = watcher?.diagnostics()?.get("mode") as? String,
+            entries = index.size(),
+        )
+    }
+
+    /**
+     * 桌面端「重建索引」：按**当前生效的扫描配置**重扫，不需要桌面端知道那几个开关。
+     * 配置从 [activeIndexConfig] 的指纹与索引库页大小推出来，scope 用库里存的那份。
+     */
+    /** 当前生效的扫描开关（桌面端「立即同步」要用）。 */
+    val currentRootIndex: Boolean get() = activeIndexConfig.rootEnabled ?: true
+
+    /** 当前是否开着深度索引。 */
+    val currentDeepData: Boolean get() = activeIndexConfig.deepData ?: false
+    fun rebuildCurrentAsync(cb: (Boolean) -> Unit) {
+        val config = activeIndexConfig
+        val pageSize = runCatching { db.rawQuery("PRAGMA page_size", null).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else null
+        } }.getOrNull()
+        val scope = config.scope
+        scanAsync(
+            rootIndex = config.rootEnabled ?: true,
+            systemIndex = config.systemPartitions ?: false,
+            deepData = config.deepData ?: false,
+            compactDb = pageSize == 8192L,
+            scope = scope,
+            onProgress = { _, _, _ -> },
+            onDone = { result, _ -> cb(result != null) },
+        )
+    }
     /**
      * 诊断用只读快照：索引规模、代际、置脏年龄、上次折叠/同步、监听模式与覆盖、桌面连接。
      * 只读 volatile 字段与只读结构，不加锁阻塞、不触发重建、不改设置；`stats()` 里那次

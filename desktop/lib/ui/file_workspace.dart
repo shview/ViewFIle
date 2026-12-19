@@ -63,7 +63,7 @@ typedef _TreeRow = ({
   bool expandable,
   bool expanded,
   int? total,
-  double share,
+  double? share,
 });
 
 /// What an isolate needs to sort the children of one folder: the rows, the
@@ -76,7 +76,8 @@ class FileWorkspaceState extends State<FileWorkspace> {
   static const _detailsWidth = 280.0;
   static const _timeWidth = 124.0;
   static const _sizeWidth = 84.0;
-  static const _shareWidth = 68.0;
+  static const _shareWidth = 74.0;
+  static const _shareTrackWidth = 22.0;
 
   static Map<ShortcutActivator, VoidCallback> navigationShortcuts(
     ValueGetter<FileWorkspaceState?> workspace,
@@ -660,7 +661,9 @@ class FileWorkspaceState extends State<FileWorkspace> {
               entry.isDirectory && _index.childrenOf(entry.id).isNotEmpty,
           expanded: open.contains(entry.id),
           total: total,
-          share: parentTotal <= 0 ? 0 : (bytes / parentTotal).clamp(0.0, 1.0),
+          share: parentTotal <= 0
+              ? null
+              : (bytes / parentTotal).clamp(0.0, 1.0),
         ));
         _results.add(entry);
         if (entry.isDirectory && open.contains(entry.id)) {
@@ -2151,7 +2154,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
           ),
           const SizedBox(width: 10),
           VfCount(count),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           VfQuietButton(
             open: _advanced,
             tooltip: '高级搜索筛选',
@@ -2160,10 +2163,10 @@ class FileWorkspaceState extends State<FileWorkspace> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 const Icon(Icons.tune_rounded, size: 15),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 const Text('筛选'),
                 if (filters > 0) ...[
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 5),
                   _filterBadge(c, filters),
                 ],
               ],
@@ -2243,7 +2246,7 @@ class FileWorkspaceState extends State<FileWorkspace> {
                   size: 14,
                   color: c.tertiary,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 Text(date ?? (start ? '开始日期' : '结束日期')),
               ],
             ),
@@ -2828,48 +2831,69 @@ class FileWorkspaceState extends State<FileWorkspace> {
     );
   }
 
-  /// Share of the parent's size as a short track. A bar stays readable where
-  /// a percentage would round to "0.0%" for most rows.
-  Widget _shareBar(double share) {
+  /// Share of the parent's size: a short track plus the percentage itself.
+  ///
+  /// A bar alone stays readable where a percentage rounds to "0.0%", so both are
+  /// kept; the bar shrinks (not the number) when the window is narrow. [share] is
+  /// null when the parent's size is unknown, which reads as "—" rather than 0%.
+  Widget _shareBar(double? share) {
     final c = WorkspaceColors.of(context);
-    return Tooltip(
-      message: '占父目录 ${(share * 100).toStringAsFixed(1)}%',
-      waitDuration: const Duration(milliseconds: 700),
-      child: Center(
-        child: SizedBox(
-          width: 44,
-          height: 4,
-          child: Stack(
-            children: [
-              // A box without a child takes the smallest allowed size, which
-              // in a Stack is zero, so both parts fill explicitly.
-              SizedBox.expand(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: c.line,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              if (share > 0)
-                Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: FractionallySizedBox(
-                    widthFactor: share.clamp(0.07, 1.0),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: c.isDark
-                            ? c.secondary
-                            : c.ink.withValues(alpha: 0.34),
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                      child: const SizedBox.expand(),
+    final Widget track = SizedBox(
+      width: _shareTrackWidth,
+      height: 4,
+      child: share == null
+          ? null
+          : Stack(
+              children: [
+                // A box without a child takes the smallest allowed size, which
+                // in a Stack is zero, so both parts fill explicitly.
+                SizedBox.expand(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: c.line,
+                      borderRadius: BorderRadius.circular(2),
                     ),
                   ),
                 ),
-            ],
+                if (share > 0)
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: FractionallySizedBox(
+                      widthFactor: share.clamp(0.07, 1.0),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: c.isDark
+                              ? c.secondary
+                              : c.ink.withValues(alpha: 0.34),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+    );
+    return Tooltip(
+      message: share == null ? '父目录大小未知' : '占父目录 ${percentLabel(share)}',
+      waitDuration: const Duration(milliseconds: 700),
+      // 两段都用 Flexible：窄窗口下先缩短短条、再让数字省略，绝不溢出。
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          Flexible(child: Align(alignment: Alignment.centerRight, child: track)),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              shareLabel(share),
+              textAlign: TextAlign.right,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: VfText.caption(c.secondary),
+            ),
           ),
-        ),
+        ],
       ),
     );
   }

@@ -32,6 +32,30 @@ class DesktopIndexWireTest {
     }
 
     @Test
+    fun fullFrameCarriesTheReadOnlyPhoneSettings() {
+        val rows = soa(Entry(2, 0, "Downloads", dir = true))
+        val frame = DesktopIndexFrame(
+            "full", "abc", 4, entries = 1, rows = rows,
+            settings = desktopSettingsOf(
+                deep = true,
+                system = false,
+                pageSize = 8192L,
+                root = true,
+                storage = null,
+                watchMode = "inotify",
+                entries = 1,
+            ),
+        )
+        val header = lines(frame).first()
+        // 头部仍是合法 JSON，多了一个 settings 对象；拿不到的值写 null。
+        assertEquals(
+            "{\"version\":1,\"mode\":\"full\",\"epoch\":\"abc\",\"revision\":4,\"base\":0," +
+                "\"entries\":1,\"settings\":{\"deep\":true,\"system\":false,\"compact\":true," +
+                "\"root\":true,\"storage\":null,\"watch\":\"inotify\",\"entries\":1}}",
+            header,
+        )
+    }
+    @Test
     fun committedDeltaIsAlreadyVisibleBeforeTheMobileSnapshotRefreshes() {
         var revision = 0L
         val feed = DesktopIndexFeed({ ++revision })
