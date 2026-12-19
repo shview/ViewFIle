@@ -31,6 +31,25 @@ internal object DesktopIndexWire {
     }
 
     private class Writer(private val output: OutputStream) {
+    /**
+     * full 帧头里声明的条目数必须**等于实际写出的行数**：桌面端按这个数校验传输完整性，
+     * 而写行时会跳过「父行不在这一帧里」的孤儿行，所以这里提前数一遍（判定与写行完全一致）。
+     */
+    private fun frameEntries(frame: DesktopIndexFrame): Int {
+        val snap = frame.snap ?: return frame.entries
+        val alive = HashSet<Long>(snap.rowCount * 2)
+        for (i in 0 until snap.rowCount) {
+            if (IndexRows.isAlive(snap, i)) alive.add(IndexRows.entryId(snap, i))
+        }
+        var count = 0
+        for (i in 0 until snap.rowCount) {
+            if (!IndexRows.isAlive(snap, i)) continue
+            val parent = IndexRows.parentEntryId(snap, i)
+            if (parent != 0L && parent !in alive) continue
+            count++
+        }
+        return count
+    }
         private val number = ByteArray(20)
 
         fun write(frame: DesktopIndexFrame) {
@@ -43,7 +62,7 @@ internal object DesktopIndexWire {
             ascii(",\"base\":")
             integer(frame.base)
             ascii(",\"entries\":")
-            integer(frame.entries.toLong())
+            integer(frameEntries(frame).toLong())
             frame.error?.let {
                 ascii(",\"error\":")
                 text(it)
