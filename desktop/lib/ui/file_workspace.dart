@@ -12,6 +12,7 @@ import '../core/viewfile_core.dart';
 import 'csv_export_dialog.dart';
 import 'design.dart';
 import 'kit.dart';
+import 'preview_pane.dart';
 
 class FileWorkspace extends StatefulWidget {
   const FileWorkspace({
@@ -3013,6 +3014,17 @@ class FileWorkspaceState extends State<FileWorkspace> {
                       timeLabel(
                         DateTime.fromMillisecondsSinceEpoch(item.mtimeMs),
                       ),
+                    ),
+                  if (item != null && !item.isDirectory && items.length == 1)
+                    PreviewSection(
+                      // 换选中项时 key 跟着变，旧的那份结果会被丢弃、状态从头开始。
+                      key: ValueKey('preview-${item.id}-${item.size}-${item.mtimeMs}'),
+                      adb: widget.adb,
+                      device: widget.device,
+                      path: path,
+                      name: item.name,
+                      size: item.size,
+                      mtimeMs: item.mtimeMs,
                     ),
                   if (items.length <= 1)
                     VfProperty('完整路径', path, selectable: true),

@@ -324,6 +324,31 @@ class DesktopAdb {
   static String _noExisting(String target) =>
       '[ ! -e $target ] && [ ! -L $target ]';
 
+  /// 预览用：读取远程文件的前 [maxBytes] 字节。文本预览只取开头，不整份下载。
+  ///
+  /// 普通用户能读的路径直接读；只有 root 才能读的（`/data/data` 等）会再用 `su`
+  /// 试一次，两次都失败就把后一次的原因抛回去。走 `exec-out` 而不是 `shell`，
+  /// 免得伪终端把控制字符吃掉。
+  Future<String> readHeadText(
+    DesktopDevice device,
+    String path,
+    int maxBytes, {
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    if (!_canonical(path)) throw ArgumentError('路径不合法，无法预览。');
+    if (maxBytes <= 0) throw ArgumentError('读取长度必须为正。');
+    final command = 'head -c $maxBytes ${_quote(path)}';
+    try {
+      return await run(['exec-out', command], device: device, timeout: timeout);
+    } on StateError {
+      return run(
+        ['exec-out', 'su -c ${_quote(command)}'],
+        device: device,
+        timeout: timeout,
+      );
+    }
+  }
+
   /// Downloads [path] into [localDirectory] under a temporary name first, so
   /// that an interrupted transfer never leaves a partial file behind.
   /// [bytes] is the expected size; it sets the time allowed.
