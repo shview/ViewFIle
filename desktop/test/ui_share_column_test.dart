@@ -90,6 +90,10 @@ void main() {
     await tester.pumpAndSettle();
     // 下载 合计 7 MB：说明.txt 4 MB → 57.1%（文件用自身大小，不依赖目录统计）。
     expect(find.text('57.1%'), findsOneWidget);
+    // 排版回归：占比数字给的是固定宽度、不省略（之前是 Flexible + ellipsis，窄列时显示成「100...」）。
+    final label = tester.widget<Text>(find.text('57.1%'));
+    expect(label.overflow, TextOverflow.clip);
+    expect(tester.getSize(find.text('57.1%')).width, greaterThan(40));
     expect(find.textContaining('%'), findsWidgets);
 
     await tester.tap(find.byTooltip('展开（→）'));

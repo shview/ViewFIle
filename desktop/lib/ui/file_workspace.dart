@@ -76,7 +76,9 @@ class FileWorkspaceState extends State<FileWorkspace> {
   static const _detailsWidth = 280.0;
   static const _timeWidth = 124.0;
   static const _sizeWidth = 84.0;
-  static const _shareWidth = 74.0;
+  // 占比列：短条 + 「100.0%」这类数字，数字给固定宽度，宁可缩短短条也不让数字被省略号吃掉。
+  static const _shareWidth = 108.0;
+  static const _shareLabelWidth = 52.0;
   static const _shareTrackWidth = 22.0;
 
   static Map<ShortcutActivator, VoidCallback> navigationShortcuts(
@@ -2882,14 +2884,15 @@ class FileWorkspaceState extends State<FileWorkspace> {
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
           Flexible(child: Align(alignment: Alignment.centerRight, child: track)),
-          const SizedBox(width: 5),
-          Flexible(
+          const SizedBox(width: 6),
+          SizedBox(
+            width: _shareLabelWidth,
             child: Text(
               shareLabel(share),
               textAlign: TextAlign.right,
               maxLines: 1,
               softWrap: false,
-              overflow: TextOverflow.ellipsis,
+              overflow: TextOverflow.clip,
               style: VfText.caption(c.secondary),
             ),
           ),
