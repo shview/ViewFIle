@@ -1,4 +1,4 @@
-#include "win32_window.h"
+﻿#include "win32_window.h"
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
@@ -27,6 +27,8 @@ namespace {
 // Both are logical (96 dpi) pixels and scaled for the window's DPI below.
 constexpr int kCaptionHeightDips = 40;
 constexpr int kCaptionButtonsWidthDips = 138;  // 3 × 46
+
+// 标题条的两次按下：自己判双击（详见 WM_NCLBUTTONDOWN），拖动仍交给系统的移动循环。
 
 // Thickness of the invisible resize border that replaces the removed frame.
 int ResizeFrame(HWND window) {
@@ -298,6 +300,16 @@ Win32Window::MessageHandler(HWND hwnd,
         return HTCAPTION;
       }
       return HTCLIENT;
+    }
+
+    case WM_NCLBUTTONDBLCLK: {
+      // 自绘标题条没有原生 caption，DefWindowProc 不会替我们把双击变成最大化，
+      // 只能自己接：双击标题条 = 最大化 / 还原（和系统窗口一致）。
+      if (wparam == HTCAPTION) {
+        PostMessage(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+        return 0;
+      }
+      break;
     }
 
     case WM_ACTIVATE:
