@@ -86,6 +86,8 @@ class SearchIndex {
         val dirDenseIdx: Map<String, Int>,
         val denseStats: Map<Int, DirStat>,
         val delta: Delta? = null,
+        /** 名字 gram 索引（只覆盖 base 行，尾部行由查询整体当候选）；没有它时查询退回全扫。 */
+        val gram: SearchGram? = null,
     ) {
         val baseN: Int get() = soa?.n ?: 0
         val tailN: Int get() = delta?.tail?.count ?: 0
@@ -305,8 +307,9 @@ class SearchIndex {
     /**
      * 按与 `prepare` 完全相同的流程装配快照，只是行来自内存而不是数据库。
      * 测试里用它生成「同内容全量重建」的参照，保证比较的是同一条流水线。
+     * [gram] 为 false 时不建 gram 索引——参照物要能走「全扫」那条路，才能和加速路径比对。
      */
-    internal fun buildFromRows(rows: List<BuildRow>): Snapshot {
+    internal fun buildFromRows(rows: List<BuildRow>, gram: Boolean = true): Snapshot {
         val s = SoA(rows.size)
         val denseOf = HashMap<Long, Int>(maxOf(16, rows.size * 2))
         val total = rows.sumOf { it.name.toByteArray(Charsets.UTF_8).size }
@@ -332,14 +335,19 @@ class SearchIndex {
         for ((i, row) in rows.withIndex()) {
             row.listedMtime?.let { reconciled[i] = it }
         }
-        return finishBuild(s, rows.size, reconciled)
+        return finishBuild(s, rows.size, reconciled, gram)
     }
 
     /**
-     * 载入后半段：欧拉区间 → 排序 → 名字池去重 → 目录映射/统计。
+     * 载入后半段：欧拉区间 → 排序 → 名字池去重 → 目录映射/统计 → gram 索引。
      * 与数据库无关，所以全量参照与增量测试都能走这里。
      */
-    private fun finishBuild(s: SoA, dense: Int, reconciled: Map<Int, Long>): Snapshot {
+    private fun finishBuild(
+        s: SoA,
+        dense: Int,
+        reconciled: Map<Int, Long>,
+        withGram: Boolean = true,
+    ): Snapshot {
         assignDirectoryIntervals(s.parentId, s.tin, s.tout)
         // 排序 + 池去重必须先于目录映射：pathOfIdx 依赖去重后的 nameRef/nameOff
         // （曾因顺序颠倒，目录映射读到 IntArray(0) 的 nameRef → length=0; index=0）
@@ -390,7 +398,47 @@ class SearchIndex {
         for ((idx, st) in aggregate) {
             stats[idx] = DirStat(st.direct, st.recursiveCount, st.recursiveSize)
         }
-        return Snapshot(s, directories, dirIndex, stats)
+        val gram = if (withGram && dense > 0) buildGram(s, dense, order) else null
+        return Snapshot(s, directories, dirIndex, stats, gram = gram)
+    }
+
+    /**
+     * 建 gram 索引：按 sortIdx 走一遍，同名的行只折一次名字，再整组交给 [SearchGram.addRows]。
+     * 折叠规则与查询路径一致（`foldPool` 有就用它，否则按 ASCII 折叠原名字节），
+     * 否则候选集合就不是命中的超集了。
+     */
+    private fun buildGram(s: SoA, dense: Int, order: IntArray): SearchGram {
+        val gram = SearchGram(dense)
+        var rows = IntArray(64)
+        var buffer = ByteArray(256)
+        var i = 0
+        while (i < dense) {
+            val ref = s.nameRef[order[i]]
+            var j = i + 1
+            while (j < dense && s.nameRef[order[j]] == ref) j++
+            val count = j - i
+            if (rows.size < count) rows = IntArray(count)
+            for (k in 0 until count) rows[k] = order[i + k]
+
+            var foldedSize = 0
+            if (s.foldOff.isNotEmpty() && s.foldOff[ref + 1] > s.foldOff[ref]) {
+                foldedSize = s.foldOff[ref + 1] - s.foldOff[ref]
+                if (buffer.size < foldedSize) buffer = ByteArray(foldedSize)
+                System.arraycopy(s.foldPool, s.foldOff[ref], buffer, 0, foldedSize)
+            } else {
+                val from = s.nameOff[ref]
+                val to = s.nameOff[ref + 1]
+                foldedSize = to - from
+                if (buffer.size < foldedSize) buffer = ByteArray(foldedSize)
+                for (k in 0 until foldedSize) {
+                    val c = s.namePool[from + k].toInt() and 0xFF
+                    buffer[k] = if (c in 0x41..0x5A) (c + 32).toByte() else s.namePool[from + k]
+                }
+            }
+            gram.addRows(rows, count, buffer, foldedSize)
+            i = j
+        }
+        return gram
     }
 
     // ---------- 查询 ----------
@@ -419,11 +467,18 @@ class SearchIndex {
         return out
     }
 
-    /** 会话排序：name=序号反转；size/time=并行数组比较排序 */
+    /** 会话排序：name=按折叠名重排（查询结果默认是相关度序，显式按名字排序时才动）；size/time=并行数组比较排序 */
     fun sortResult(r: QueryResult, key: String, desc: Boolean) {
         if (r.snap.soa == null) return
         when (key) {
-            "name" -> if (desc) r.ids.reverse()
+            "name" -> {
+                val s = r.snap.soa!!
+                val tail = r.snap.delta?.tail
+                val boxed = r.ids.toTypedArray()
+                boxed.sortWith { x, y -> cmpFolded(s, tail, x, y) }
+                for (i in boxed.indices) r.ids[i] = boxed[i]
+                if (desc) r.ids.reverse()
+            }
             "size" -> {
                 val boxed = r.ids.toTypedArray()
                 boxed.sortWith { x, y -> IndexRows.size(r.snap, x).compareTo(IndexRows.size(r.snap, y)) }
@@ -605,6 +660,34 @@ class SearchIndex {
             return QueryResult(snap, IntArray(0), 0)
         }
 
+        // gram 候选：只覆盖 base 行；尾部行整体当候选（尾部最多占 1/8 行，省一次重建 gram）。
+        // null = 这条路加速不了（没有 gram、空查询、含通配元字符），退回全扫；空集合 = 肯定无命中。
+        val candidates: BitSet? = if (tokens.isEmpty()) null else
+            snap.gram?.plan(tokens)?.also { bits -> if (tailN > 0) bits.set(baseN, baseN + tailN) }
+
+        // 命中排序：完全相等 > 前缀命中 > 其他子串命中；同一档内保持原来的折叠名序。
+        // 两边的折叠名都按 [SearchGramText] 折过，所以大小写敏感查询的排序也是大小写无关的。
+        val exactTarget = if (tokens.isEmpty()) null else SearchGramText.foldText(q)
+        val prefixTarget = tokens.firstOrNull()?.let { SearchGramText.foldToken(it) }
+        val rankBuckets = if (tokens.isNotEmpty() && limit > 0) {
+            arrayOf(HitBucket(limit), HitBucket(limit), HitBucket(limit))
+        } else null
+        val ranked = rankBuckets != null
+
+        fun rankOf(i: Int): Int {
+            if (exactTarget != null &&
+                matchesFoldedName(s, tail, baseN, i, exactTarget, prefixOnly = false)
+            ) {
+                return 0
+            }
+            if (prefixTarget != null &&
+                matchesFoldedName(s, tail, baseN, i, prefixTarget, prefixOnly = true)
+            ) {
+                return 1
+            }
+            return 2
+        }
+
         val baseOrder = s.sortIdx
         val seq: IntIterator = if (tailN > 0 && baseOrder != null) {
             // base 的 sortIdx 流与尾部有序 run 归并；两侧都按折叠名有序。
@@ -639,15 +722,89 @@ class SearchIndex {
         }
         while (seq.hasNext()) {
             val i = seq.nextInt()
-            if (matches(i)) {
-                total++
-                if (hits < limit) {
-                    if (hits == ids.size) ids = ids.copyOf(ids.size * 2)
-                    ids[hits++] = i
-                }
+            // 候选过滤放在最前面：绝大多数行在这里就被排除了，省掉后面每个 token 的字节比较。
+            if (candidates != null && !candidates.get(i)) continue
+            if (!matches(i)) continue
+            total++
+            if (rankBuckets != null) {
+                rankBuckets[rankOf(i)].add(i)
+            } else if (hits < limit) {
+                if (hits == ids.size) ids = ids.copyOf(ids.size * 2)
+                ids[hits++] = i
             }
         }
-        return QueryResult(snap, ids.copyOf(hits), total)
+        val buckets = if (ranked) rankBuckets!! else return QueryResult(snap, ids.copyOf(hits), total)
+        val wanted = minOf(limit, buckets.sumOf { it.size })
+        val out = IntArray(wanted)
+        var p = 0
+        for (bucket in buckets) {
+            val take = minOf(bucket.size, wanted - p)
+            if (take > 0) System.arraycopy(bucket.array, 0, out, p, take)
+            p += take
+            if (p >= wanted) break
+        }
+        return QueryResult(snap, out, total)
+    }
+
+    /**
+     * 折叠名与目标字节的比较：[prefixOnly] 为 false 时要求整体相等，为 true 时要求以它开头。
+     * 与 [bytesContain] 用同一套池与折叠规则（有 `foldPool` 用它，否则比较时折 ASCII 大写），
+     * 所以排序档位的判定和命中判定是同一种语义。
+     */
+    private fun matchesFoldedName(
+        s: SoA,
+        tail: Tail?,
+        baseN: Int,
+        index: Int,
+        target: ByteArray,
+        prefixOnly: Boolean,
+    ): Boolean {
+        val pool: ByteArray
+        var a: Int
+        var b: Int
+        var fold: Boolean
+        if (index < baseN) {
+            val ref = s.nameRef[index]
+            if (s.foldOff.isNotEmpty() && s.foldOff[ref + 1] > s.foldOff[ref]) {
+                pool = s.foldPool; a = s.foldOff[ref]; b = s.foldOff[ref + 1]; fold = false
+            } else {
+                pool = s.namePool; a = s.nameOff[ref]; b = s.nameOff[ref + 1]; fold = true
+            }
+        } else {
+            val t = index - baseN
+            val at = tail ?: return false
+            if (at.foldOff[t + 1] > at.foldOff[t]) {
+                pool = at.foldPool; a = at.foldOff[t]; b = at.foldOff[t + 1]; fold = false
+            } else {
+                pool = at.namePool; a = at.nameOff[t]; b = at.nameOff[t + 1]; fold = true
+            }
+        }
+        val length = b - a
+        if (prefixOnly) {
+            if (target.size > length) return false
+        } else if (target.size != length) {
+            return false
+        }
+        for (k in target.indices) {
+            var c = pool[a + k].toInt() and 0xFF
+            if (fold && c in 0x41..0x5A) c += 32
+            if (c != (target[k].toInt() and 0xFF)) return false
+        }
+        return true
+    }
+
+    /** 排序分档用的定长桶：按名字序追加，超过 [cap] 之后丢弃（同档内先到的一定是更靠前的名字）。 */
+    private class HitBucket(private val cap: Int) {
+        var array = IntArray(minOf(cap, 64))
+            private set
+        var size = 0
+            private set
+
+        fun add(value: Int) {
+            if (size >= cap) return
+            if (size == array.size) array = array.copyOf(minOf(cap, array.size * 2))
+            array[size++] = value
+        }
     }
 
     // ---------- 增量 ----------
@@ -791,7 +948,8 @@ class SearchIndex {
 
         val next = Delta(newTail, deadTins, deadTail, overrides, order)
         for ((i, row) in changes.added.withIndex()) tailById[row.entryId] = prevTailN + i
-        snapshot = Snapshot(s, snap.dirs, snap.dirDenseIdx, snap.denseStats, next)
+        // gram 只覆盖 base 行，这一代继续沿用：尾部行由查询整体当候选（见 queryResult）。
+        snapshot = Snapshot(s, snap.dirs, snap.dirDenseIdx, snap.denseStats, next, snap.gram)
         stale = false
         staleSinceNanos = 0L
         generation++
