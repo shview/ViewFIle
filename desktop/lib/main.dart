@@ -630,6 +630,10 @@ class _DesktopHomeState extends State<_DesktopHome> {
         : ready.length == 1
         ? ready.single
         : remembered ?? retained ?? (next.length == 1 ? next.single : null);
+    DesktopLog.info(
+      'devices: count=${next.length} ready=${ready.length} '
+      'remembered=$_rememberedSerial selected=${selected?.serial}',
+    );
     if (selected != null && selected.ready) {
       _rememberSerial(selected.serial);
       _resolveDeviceLabel(selected);

@@ -8,6 +8,7 @@
     <!-- Shizuku（T2 免 root 层） -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <application
+        android:networkSecurityConfig="@xml/network_security_config"
         android:label="ViewFile"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
