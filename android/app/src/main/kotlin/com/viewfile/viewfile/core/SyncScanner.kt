@@ -524,7 +524,8 @@ internal class SyncScanner(
         private const val TAG = "ViewFile/Sync"
         private const val MAX_PRIVILEGED_DIRS = 2000
         /** 一次 su 调用列多少个目录。命令长度大约每个目录 100 字节，128 个远低于单个参数的上限。 */
-        internal const val PRIVILEGED_BATCH_SIZE = 128
+        // 桌面中转一次往返约 87-100 毫秒，批量越大越省：256 个目录一次摊薄到每目录 ~0.4 毫秒。
+internal const val PRIVILEGED_BATCH_SIZE = 256
         private const val MAX_UNSTABLE_RETRIES = 2
         internal fun inRoot(path: String, root: String): Boolean = path == root || path.startsWith("$root/")
     }

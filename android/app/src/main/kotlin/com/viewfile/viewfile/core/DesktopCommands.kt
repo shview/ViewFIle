@@ -55,14 +55,21 @@ private fun jsonObject(values: Map<String, Any?>): String = buildString {
         first = false
         append(quote(key))
         append(':')
-        when (value) {
-            null -> append("null")
-            is Boolean -> append(if (value) "true" else "false")
-            is Number -> append(value)
-            else -> append(quote(value.toString()))
-        }
+        append(jsonValue(value))
     }
     append('}')
+}
+
+/** 标量按原样，嵌套 map 递归（`relay` 这类子对象要用）。 */
+private fun jsonValue(value: Any?): String = when (value) {
+    null -> "null"
+    is Boolean -> if (value) "true" else "false"
+    is Number -> value.toString()
+    is Map<*, *> -> jsonObject(
+        value.entries.associate { (key, nested) -> key.toString() to nested },
+    )
+    is Iterable<*> -> value.joinToString(",", "[", "]", transform = ::jsonValue)
+    else -> quote(value.toString())
 }
 
 internal fun quote(value: String): String = buildString {

@@ -137,7 +137,8 @@ object ShizukuShell {
 
 /** 特权命令统一入口：优先 root，其次 Shizuku，最后无特权 */
 object PrivShell {
-    enum class Tier { ROOT, SHIZUKU, ADB_SHELL, NONE }
+    /// 特权后端顺序：root > Shizuku > 桌面中转 > ADB 授权（保留，基本不可用） > 无。
+    enum class Tier { ROOT, SHIZUKU, RELAY, ADB_SHELL, NONE }
 
     /**
      * 特权后端的选择顺序：root > Shizuku > ADB 授权通道（桌面端用 adb 拉起的 shell 守护进程）。
@@ -148,9 +149,11 @@ object PrivShell {
         rootAvailable: Boolean,
         shizukuAvailable: Boolean,
         adbShellAvailable: Boolean,
+        relayAvailable: Boolean = false,
     ): Tier = when {
         rootAvailable -> Tier.ROOT
         shizukuAvailable -> Tier.SHIZUKU
+        relayAvailable -> Tier.RELAY
         adbShellAvailable -> Tier.ADB_SHELL
         else -> Tier.NONE
     }
@@ -159,6 +162,7 @@ object PrivShell {
         SuShell.getAvailable(refresh),
         ShizukuShell.getAvailable(refresh),
         AdbShellShell.getAvailable(refresh),
+        RelayShell.getAvailable(refresh),
     )
 
     /** /data/data 等只有真 root 能碰；Android/data 原始路径与 tmp 对 shell 也开放 */
@@ -172,23 +176,26 @@ object PrivShell {
     fun run(cmd: String, timeoutMs: Long = 15000): SuShell.Result = when (tier()) {
         Tier.ROOT -> SuShell.run(cmd, timeoutMs)
         Tier.SHIZUKU -> ShizukuShell.run(cmd, timeoutMs)
+        Tier.RELAY -> RelayShell.run(cmd, timeoutMs)
         Tier.ADB_SHELL -> AdbShellShell.run(cmd, timeoutMs)
-        Tier.NONE -> SuShell.Result(-1, "", "无可用特权后端（root / Shizuku / ADB 授权）")
+        Tier.NONE -> SuShell.Result(-1, "", "无可用特权后端（root / Shizuku / 桌面中转 / ADB 授权）")
     }
 
     fun runStream(cmd: String, timeoutMs: Long = 600000, onLine: (String) -> Unit): SuShell.Result =
         when (tier()) {
             Tier.ROOT -> SuShell.runStream(cmd, timeoutMs, onLine)
             Tier.SHIZUKU -> ShizukuShell.runStream(cmd, timeoutMs, onLine)
+            Tier.RELAY -> RelayShell.runStream(cmd, timeoutMs, onLine)
             Tier.ADB_SHELL -> AdbShellShell.runStream(cmd, timeoutMs, onLine)
-            Tier.NONE -> SuShell.Result(-1, "", "无可用特权后端（root / Shizuku / ADB 授权）")
+            Tier.NONE -> SuShell.Result(-1, "", "无可用特权后端（root / Shizuku / 桌面中转 / ADB 授权）")
         }
 
     fun runBinary(cmd: String, timeoutMs: Long = 600000,
                   onChunk: (ByteArray, Int) -> Unit): SuShell.Result = when (tier()) {
         Tier.ROOT -> SuShell.runBinary(cmd, timeoutMs, onChunk)
         Tier.SHIZUKU -> ShizukuShell.runBinary(cmd, timeoutMs, onChunk)
+        Tier.RELAY -> RelayShell.runBinary(cmd, timeoutMs, onChunk)
         Tier.ADB_SHELL -> AdbShellShell.runBinary(cmd, timeoutMs, onChunk)
-        Tier.NONE -> SuShell.Result(-1, "", "无可用特权后端（root / Shizuku / ADB 授权）")
+        Tier.NONE -> SuShell.Result(-1, "", "无可用特权后端（root / Shizuku / 桌面中转 / ADB 授权）")
     }
 }

@@ -21,6 +21,8 @@ object Fs {
                 PrivShell.Tier.ROOT -> rootListing(path, tier)
                 PrivShell.Tier.SHIZUKU ->
                     err("该目录只有真正的 root 才能读取（Shizuku 的 shell 身份不够）")
+                PrivShell.Tier.RELAY ->
+                    err("该目录只有真正的 root 才能读取（桌面中转的 shell 身份不够）")
                 PrivShell.Tier.ADB_SHELL ->
                     err("该目录只有真正的 root 才能读取（ADB 授权通道的 shell 身份不够）")
                 PrivShell.Tier.NONE ->

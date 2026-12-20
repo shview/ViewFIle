@@ -111,7 +111,15 @@ internal object DesktopCompanion {
                         DesktopIndexWire.write(socket.outputStream, frame)
                     }
                 }
-                DesktopCommand.SETTINGS -> control(socket, settingsReply(Engine.desktopSettingsPayload()))
+                DesktopCommand.SETTINGS -> {
+                    // 桌面端在请求里带上中转端口与令牌：手机缓存它们并在应答里回显。
+                    val relayPort = (request.opt("relayPort") as? Number)?.toInt()
+                    val relayToken = (request.opt("relayToken") as? String)?.takeIf { it.isNotBlank() }
+                    val relay = if (relayPort != null && relayToken != null) {
+                        mapOf("port" to relayPort, "token" to relayToken)
+                    } else null
+                    control(socket, settingsReply(Engine.desktopSettingsPayload(relay)))
+                }
                 DesktopCommand.REBUILD -> {
                     // 重建是异步启动：这里只回「有没有真的开始」，完成与否由下一次取帧/诊断看到。
                     val started = Engine.startRebuildForDesktop()

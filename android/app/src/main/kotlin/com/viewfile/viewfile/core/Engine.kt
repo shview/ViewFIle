@@ -434,13 +434,24 @@ object Engine {
      * 桌面端 `SETTINGS` 用：在 [desktopSettings] 之上补三样桌面端关心的东西——
      * 当前特权层级、原生监听是否在跑、内存索引置脏多久。全部只读。
      */
-    fun desktopSettingsPayload(): Map<String, Any?> {
+    /**
+     * `SETTINGS` 的应答。`relay` 是桌面端在请求里带过来的中转端口与令牌：这里先把它交给
+     * [RelayShell] 缓存（应用马上就能用），再原样回显，方便桌面端确认「手机是否已采纳」。
+     */
+    fun desktopSettingsPayload(relay: Map<String, Any?>? = null): Map<String, Any?> {
+        if (relay != null) {
+            RelayShell.configure(
+                (relay["port"] as? Number)?.toInt(),
+                relay["token"] as? String,
+            )
+        }
         val watching = synchronized(watcherLock) { watcher }?.isRunning() == true
-        return desktopSettings() + mapOf(
+        val base = desktopSettings() + mapOf(
             "tier" to PrivShell.tier().name,
             "watching" to watching,
             "indexStaleMs" to index.staleForMs().takeIf { it > 0 },
         )
+        return if (relay == null) base else base + mapOf("relay" to relay)
     }
 
     /**
@@ -1026,6 +1037,11 @@ object Engine {
         )
         // Shizuku 与 ADB 授权通道都是 shell 身份：使用共享存储视图和 tmp，不能读 /data/data。
         PrivShell.Tier.SHIZUKU -> listOf(
+            Area("/storage/emulated/0/Android", "/storage/emulated/0/Android"),
+            Area("/data/local/tmp", "/data/local/tmp"),
+        )
+        // 桌面中转与 ADB 授权通道同样是 shell 身份：共享存储视图 + tmp，读不到 /data/data。
+        PrivShell.Tier.RELAY -> listOf(
             Area("/storage/emulated/0/Android", "/storage/emulated/0/Android"),
             Area("/data/local/tmp", "/data/local/tmp"),
         )

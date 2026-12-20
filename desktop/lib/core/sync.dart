@@ -55,6 +55,13 @@ class DesktopSync {
   int _connectFailures = 0;
   bool _forceFull = false;
   DateTime? _lastRecovery;
+  /// 桌面中转：手机回环端口要转发到本机的这个端口（控制桥），以及桥的令牌。
+  int? relayTargetPort;
+  String? relayToken;
+  String? _relaySerial;
+  String? relayError;
+  bool get relayEstablished => _relaySerial != null;
+
   Future<DesktopUpdate>? _receive;
   Future<void>? _recovery;
 
@@ -89,6 +96,16 @@ class DesktopSync {
     _device = device;
     _port = port;
     _token = token;
+    await _ensureRelayReverse(device);
+    // 连上就把中转端口/令牌下发给手机（不需要用户打开设置页）：手机侧缓存后
+    // `PrivShell.tier()` 才会选到 RELAY。失败只记日志，不影响取索引。
+    if (_relaySerial != null) {
+      try {
+        await requestSettings();
+      } catch (error) {
+        relayError = '下发中转参数失败：$error';
+      }
+    }
   }
 
   Future<DesktopUpdate> poll() {
@@ -242,12 +259,40 @@ class DesktopSync {
     _port = null;
     _token = null;
     final recovery = _recovery;
+    await _removeRelayReverse();
     await Future.wait([
       if (device != null && port != null) _removePort(device, port),
       ?recovery,
     ]);
   }
 
+  /// 建立（或补建）手机→电脑的反向端口。失败只记原因，不影响主链路：
+  /// 少了这条通道只是少一条特权车道，索引照样同步。
+  Future<void> _ensureRelayReverse(DesktopDevice device) async {
+    final port = relayTargetPort;
+    if (port == null) return;
+    if (_relaySerial == device.serial) return;
+    try {
+      await adb.reverse(device, port);
+      _relaySerial = device.serial;
+      relayError = null;
+    } catch (error) {
+      _relaySerial = null;
+      relayError = '反向端口建立失败：$error';
+    }
+  }
+
+  Future<void> _removeRelayReverse() async {
+    final serial = _relaySerial;
+    final port = relayTargetPort;
+    _relaySerial = null;
+    if (serial == null || port == null) return;
+    try {
+      await adb.reverseRemove(DesktopDevice(serial, '', 'device'), port);
+    } catch (_) {
+      // USB 拔掉后转发规则可能已经不存在了，忽略即可。
+    }
+  }
   Future<void> _removePort(DesktopDevice device, int port) async {
     try {
       await adb.closePort(device, port);
@@ -292,6 +337,16 @@ class DesktopSync {
     }
   }
 
+  /// 控制请求体：`settings` 额外带上中转端口与令牌，手机据此配置 [RelayShell]。
+  Map<String, Object?> _controlBody(String token, String command) => {
+        'token': token,
+        'command': command,
+        if (command == 'settings' && relayTargetPort != null)
+          'relayPort': relayTargetPort!,
+        if (command == 'settings' && relayToken != null)
+          'relayToken': relayToken!,
+      };
+
   /// 控制类命令共用一条连接：发一行 JSON，读一行 JSON，然后关掉。
   Future<Map<String, Object?>> _control(String command) async {
     final port = _port;
@@ -305,7 +360,7 @@ class DesktopSync {
       timeout: const Duration(seconds: 5),
     );
     try {
-      socket.add(utf8.encode('${jsonEncode({'token': token, 'command': command})}\n'));
+      socket.add(utf8.encode('${jsonEncode(_controlBody(token, command))}\n'));
       await socket.flush();
       final line = await socket
           .cast<List<int>>()

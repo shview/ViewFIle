@@ -61,7 +61,9 @@ void main() {
         HttpStatus.badRequest,
       );
       expect(
-        (await request(manifest, 'x' * (16 * 1024 + 1), token: token)).$1,
+        // 上限放宽到 128 KB 是为了让桌面中转的批量列举脚本（几十 KB）能过；
+        // 超过上限仍然回 413。
+        (await request(manifest, 'x' * (128 * 1024 + 1), token: token)).$1,
         HttpStatus.requestEntityTooLarge,
       );
       final answer = await request(manifest, body, token: token);

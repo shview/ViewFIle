@@ -312,6 +312,29 @@ class DesktopAdb {
     }
   }
 
+  /// 让手机上的 `127.0.0.1:<port>` 指向电脑上的同一个端口（`adb reverse`）。
+  ///
+  /// 应用连 shell 身份进程会被 SELinux 拒，但 adbd 建的反向端口是允许的 —— 桌面中转
+  /// 方案就靠这条：手机把只读命令发到本机回环，电脑执行后回传。
+  Future<void> reverse(DesktopDevice device, int port) async {
+    await run(['reverse', 'tcp:$port', 'tcp:$port'], device: device);
+  }
+
+  Future<void> reverseRemove(DesktopDevice device, int port) async {
+    await run(['reverse', '--remove', 'tcp:$port'], device: device);
+  }
+
+  /// 当前设备上有效的反向转发端口（`adb reverse --list` 里解析）。
+  Future<List<int>> reversePorts(DesktopDevice device) async {
+    final output = await run(['reverse', '--list'], device: device);
+    return output
+        .split('\n')
+        .map((line) => RegExp(r'^.*tcp:(\d+) tcp:(\d+)').firstMatch(line.trim()))
+        .whereType<RegExpMatch>()
+        .map((match) => int.tryParse(match.group(1)!))
+        .whereType<int>()
+        .toList(growable: false);
+  }
   Future<int> openPort(DesktopDevice device) async {
     final output = await run([
       'forward',

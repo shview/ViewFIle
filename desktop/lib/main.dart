@@ -11,6 +11,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'core/adb_privilege.dart';
 import 'core/desktop_control.dart';
 import 'core/diagnostic_log.dart';
+import 'core/relay_shell.dart';
 import 'core/viewfile_core.dart';
 import 'core/window_chrome.dart';
 import 'ui/design.dart';
@@ -279,13 +280,23 @@ class _DesktopHomeState extends State<_DesktopHome> {
     _lifecycle = AppLifecycleListener(onExitRequested: _onExitRequested);
     WindowChrome.setStateListener(_onWindowStateChanged);
     unawaited(_readWindowState());
-    if (widget.controlEnabled) {
+    // 控制桥现在总是开：手机侧的「桌面中转」要 adb reverse 到它上面执行只读命令
+    // （应用自己连不上 shell 进程）。测试进程里不起，免得绑端口、写真实状态文件。
+    final wantBridge =
+        widget.controlEnabled || Platform.environment['FLUTTER_TEST'] != 'true';
+    if (wantBridge) {
       _control =
           DesktopControlServer.start(
             settingsDirectory: _store.settingsDirectory,
             run: _runControlAction,
           ).then<DesktopControlServer?>(
-            (server) => server,
+            (server) {
+              // 中转端口与令牌交给同步层：连上设备后由它负责 adb reverse。
+              _sync.relayTargetPort = server.port;
+              _sync.relayToken = server.token;
+              DesktopLog.info('relay bridge on ${server.port}');
+              return server;
+            },
             onError: (Object error) {
               debugPrint('ViewFile MCP bridge could not start: $error');
               return null;
@@ -508,6 +519,14 @@ class _DesktopHomeState extends State<_DesktopHome> {
         // 读手机端设置快照（与设置页走同一个 companion 通道），把条目数与特权层级
         // 一起带回来，便于脚本化验收「ADB 授权是否真的生效」。
         return _sync.requestSettings();
+      case 'shell':
+        // 桌面中转：手机上发来的**只读**命令，在这里用 adb shell 执行后回传。
+        final command = stringArgument('command', allowEmpty: true);
+        final device = _chosen;
+        if (device == null || !device.ready) {
+          throw StateError('手机没有连接。');
+        }
+        return RelayShellRunner(_adb).run(device, command);
       case 'rebuildIndex':
         await _sync.requestRebuild();
         return {'started': true};

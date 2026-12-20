@@ -10,11 +10,18 @@ class DesktopControlServer {
   DesktopControlServer._(this._server, this._manifest, this._token, this._run);
 
   static const manifestName = 'DesktopControl.json';
-  static const _bodyLimit = 16 * 1024;
+  // 桌面中转的 shell 命令可能是几十 KB 的批量列举脚本，所以放宽到 128 KB。
+  static const _bodyLimit = 128 * 1024;
   final HttpServer _server;
   final File _manifest;
   final String _token;
   final DesktopControlAction _run;
+
+  /// 控制桥端口（桌面中转要把手机上的回环端口转发到这里）。
+  int get port => _server.port;
+
+  /// 控制桥令牌（手机侧按 Bearer 携带；只在 USB/ADB 通道上传输）。
+  String get token => _token;
 
   static Future<DesktopControlServer> start({
     required String settingsDirectory,
